@@ -150,6 +150,9 @@ async function findProfile(want) {
   const connected = () => [...profiles.values()];
   const find = () => {
     const hits = connected().filter((p) => isCalled(p, w));
+    // Two copies of the extension in one profile (findTwins).
+    const twin = twinPick(hits);
+    if (twin) return twin;
     // Chrome lets two profiles share a name.
     if (hits.length > 1) throw new Error(`"${want}" could be any of ${hits.map(describe).join(', ')}; use the email`);
     return hits[0];
@@ -267,22 +270,41 @@ async function ownerOf(tabId) {
   // CDP call, so a tab id that's also one of Mike's (the agent's start at
   // 1001) can't end up in his profile (Codex review, 6 Nov).
   if (agentOnlyOn()) {
+    if (!profiles.has(AGENT_INSTANCE) && (Date.now() - STARTED_AT < RECONNECT_MS || Date.now() - (seen.drops.get(AGENT_INSTANCE) ?? 0) < RECONNECT_MS)) {
+      for (const until = Date.now() + RECONNECT_MS; Date.now() < until && !profiles.has(AGENT_INSTANCE); ) await sleep(250);
+    }
     const agent = profiles.get(AGENT_INSTANCE);
     if (agent && (tabOwner.get(tabId) === AGENT_INSTANCE || (await call(agent, 'tabs')).some((t) => t.tabId === tabId))) {
       tabOwner.set(tabId, AGENT_INSTANCE);
       return agent;
     }
+    // One of the agent's that has gone gets told why, not refused.
+    if (seen.tabs.get(tabId)?.instance === AGENT_INSTANCE) throw await goneError(tabId);
     throw agentOnlyRefusal(`it won't work in tab ${tabId}, which isn't in the agent's Chrome`);
   }
   const known = profiles.get(tabOwner.get(tabId));
   if (known) return known;
-  for (const p of profiles.values()) {
-    const tabs = await call(p, 'tabs');
-    for (const t of tabs) tabOwner.set(t.tabId, p.instance);
+  const was = tabOwner.get(tabId) ?? seen.tabs.get(tabId)?.instance;
+  // Its profile may only be reconnecting: every host drops for a moment when
+  // the service restarts (as it does whenever its code changes), and tab ids
+  // last until Chrome quits, so the tab is still there once it's back. Waited
+  // for first, so another profile that doesn't answer can't hold it up.
+  const recent = (at) => Date.now() - at < RECONNECT_MS;
+  if (was && !profiles.has(was) && (recent(STARTED_AT) || recent(seen.drops.get(was) ?? 0))) {
+    for (const until = Date.now() + RECONNECT_MS; Date.now() < until && !profiles.has(was); ) await sleep(250);
   }
+  // The profile it was last seen in first, then the rest at once: one that
+  // doesn't answer mustn't fail a tab that's in another.
+  const unanswered = [];
+  const ask = (p) => call(p, 'tabs').then((tabs) => tabs.forEach((t) => remember(p.instance, t)), (e) => unanswered.push(e));
+  if (profiles.has(was)) await ask(profiles.get(was));
+  if (!profiles.get(tabOwner.get(tabId))) await Promise.all([...profiles.values()].filter((p) => p.instance !== was).map(ask));
   const found = profiles.get(tabOwner.get(tabId));
-  if (!found) throw new Error(`no tab ${tabId} in any connected profile (browserbear tabs lists them)`);
-  return found;
+  if (found) return found;
+  // A profile that didn't answer may have it: that's not a tab that closed
+  // (handoff --wait would end, saying you'd closed it).
+  if (unanswered.length) throw unanswered[0];
+  throw await goneError(tabId);
 }
 
 // Whose a tab is: 'agent' when an agent opened it and still has it (it's in
@@ -296,7 +318,8 @@ async function whose(tabId, p = null) {
   p ||= await ownerOf(tabId);
   const tabs = await call(p, 'tabs');
   const t = tabs.find((x) => x.tabId === tabId);
-  if (!t) throw Object.assign(new Error(closedMessage(tabId)), { closed: true });
+  if (!t) throw await goneError(tabId);
+  if (agentsTab(t)) sawTab(p.instance, t);
   if (handed.has(tabId)) return { who: 'handed', t, p };
   if (t.agent === undefined) return { who: bearTabs.has(tabId) ? 'agent' : null, t, p };
   if (t.bear !== false) {
@@ -322,11 +345,11 @@ async function whose(tabId, p = null) {
 // Commands that change a page. Looking (snap, read, shot, eval, show) stays
 // open on any tab, unmarked on the user's own; these need the tab to be an
 // agent's, or the user's tab to have been lent with claim or --user-tab.
-const ACTS = new Set(['click', 'type', 'key', 'goto', 'upload', 'dialog', 'cdp', 'fill']);
+const ACTS = new Set(['click', 'hover', 'type', 'key', 'goto', 'upload', 'dialog', 'cdp', 'fill']);
 const NOT_YOURS = "If you meant a tab you opened, use the id browserbear open printed (open --id prints only that), not a match from browserbear tabs.";
 
 function refuseUserTab(cmd, tabId, { who, left, t }) {
-  const page = `"${t.title.slice(0, 60)}" <${t.url.slice(0, 100)}>`;
+  const page = `"${redact(t.title).slice(0, 60)}" <${redact(t.url).slice(0, 100)}>`;
   if (left) {
     return new Error(
       `tab ${tabId} (${page}) was opened by an agent, but it has left BrowserBear's window without a handoff (the user may have dragged it into one of their own windows), so it counts as theirs now and BrowserBear won't ${cmd} ${cmd === 'close' ? 'it' : 'in it'}. snap, read, shot and eval can still look at it. ` +
@@ -350,7 +373,135 @@ function refuseUserTab(cmd, tabId, { who, left, t }) {
   );
 }
 
-const closedMessage = (tabId) => `tab ${tabId} has closed, so there's nothing left to act on. browserbear tabs lists what's open`;
+// Agents' tabs as last seen, and when each profile last dropped, so an agent
+// whose tab has gone hears why, not just "no tab". On 19 Nov 2026 an agent's
+// Zoho tab vanished three ways in ten minutes: the page closed it, Chrome
+// crashed (every profile dropped at once and came back with new tab ids),
+// and the page closed it again. On disk, as the service restarts whenever
+// its code changes, which it did a second after the crash.
+const SEEN = path.join(HOME, 'seen-tabs.json');
+const STARTED_AT = Date.now();
+const RECONNECT_MS = 10_000;
+const SEEN_MAX = 300;
+const SEEN_DAYS_MS = 2 * 24 * 3600_000;
+const seen = (() => {
+  try {
+    const { tabs, drops } = JSON.parse(fs.readFileSync(SEEN, 'utf8'));
+    return { tabs: new Map(tabs), drops: new Map(drops) };
+  } catch {
+    return { tabs: new Map(), drops: new Map() };
+  }
+})();
+let seenTimer = null;
+// now: a profile dropping, which the service may restart a moment after
+// (Chrome's crash on 19 Nov came a second before a code change).
+function saveSeen(now = false) {
+  if (now) {
+    clearTimeout(seenTimer);
+    seenTimer = null;
+    return writeSeen();
+  }
+  seenTimer ||= setTimeout(() => {
+    seenTimer = null;
+    writeSeen();
+  }, 1000);
+}
+// The service exits as soon as its code changes, which can be inside that second.
+process.on('exit', () => seenTimer && writeSeen());
+function writeSeen() {
+  // Two days is plenty to explain a tab that went; older ones are dropped.
+  const tabs = [...seen.tabs].filter(([, v]) => Date.now() - v.at < SEEN_DAYS_MS).sort((a, b) => a[1].at - b[1].at).slice(-SEEN_MAX);
+  seen.tabs = new Map(tabs);
+  try { fs.writeFileSync(SEEN, JSON.stringify({ tabs, drops: [...seen.drops] }), { mode: 0o600 }); } catch (e) { log('cannot save seen tabs:', e.message); }
+}
+// Only the page's address, not its query or fragment, where reset links and
+// sign-in redirects carry their tokens: this outlives the tab, on disk.
+const bareUrl = (url) => {
+  try {
+    const u = new URL(url);
+    // No hint for other pages: "file:" alone would match any file of the user's.
+    return u.protocol === 'http:' || u.protocol === 'https:' ? `${u.origin}${u.pathname}` : '';
+  } catch {
+    return '';
+  }
+};
+// One to remember: the extension says an agent opened it (or is too old to
+// say, and BrowserBear opened it), or it was lent. Not a bare id match: ids
+// from the agents' browser can collide with the user's.
+const agentsTab = (t) => t.agent === true || (t.agent === undefined && bearTabs.has(t.tabId)) || claimed.has(t.tabId);
+function sawTab(instance, t) {
+  const p = profiles.get(instance);
+  seen.tabs.set(t.tabId, { instance, profile: p ? describe(p) : instance, url: redact(bareUrl(t.url || '')), title: redact(t.title || '').slice(0, 80), at: Date.now() });
+  saveSeen();
+}
+
+const clock = (at) => new Date(at).toLocaleTimeString('en-GB', { hour12: false });
+
+// When Chrome crashed between two times, from macOS's crash reports.
+function chromeCrashBetween(from, to) {
+  const dir = path.join(os.homedir(), 'Library', 'Logs', 'DiagnosticReports');
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (!/^Google Chrome-\d{4}-\d\d-\d\d-\d{6}\.ips$/.test(f)) continue;
+      const at = fs.statSync(path.join(dir, f)).mtimeMs;
+      // A report is written just after the crash, so a little after `to`.
+      if (at >= from && at <= to + 60_000) return at;
+    }
+  } catch {}
+  return null;
+}
+
+// The error for a tab that isn't there: what happened to it, as far as can be
+// told, and where the same page is open now, if it is.
+async function goneError(tabId) {
+  // What was seen of it, unless it was in another profile from the one that
+  // has it now (an id from an earlier Chrome run, two days' worth are kept).
+  const owner = tabOwner.get(tabId);
+  const kept = seen.tabs.get(tabId);
+  let last = kept && (!owner || owner === kept.instance) ? kept : null;
+  let p = profiles.get(last?.instance ?? owner);
+  // Agent-only: nothing about the user's own profiles, asked or told.
+  if (agentOnlyOn() && (last?.instance ?? owner) !== AGENT_INSTANCE) {
+    last = kept?.instance === AGENT_INSTANCE ? kept : null;
+    p = last ? profiles.get(AGENT_INSTANCE) : null;
+  }
+  const what = last ? `tab ${tabId} ("${last.title}" <${last.url.slice(0, 100)}>, in ${last.profile})` : `tab ${tabId}`;
+  let why = null;
+  if (p) {
+    const closed = await call(p, 'closed', { tabId }, 5_000).catch(() => null);
+    if (closed?.why === 'browserbear') why = `was closed with browserbear close at ${clock(closed.at)}`;
+    else if (closed?.why === 'window') why = `closed at ${clock(closed.at)} with its whole window (someone closed the window, or that Chrome profile shut)`;
+    else if (closed) why = `was closed at ${clock(closed.at)}, by the user or by the page itself (a popup closing when it's done)`;
+    else if (last) {
+      const started = await call(p, 'started', {}, 5_000).catch(() => null);
+      if (typeof started === 'number' && started > last.at) {
+        const crash = chromeCrashBetween(last.at, started);
+        why = `${crash ? `went when Chrome crashed at ${clock(crash)}` : `went when Chrome (or that profile) quit`}. ${p.instance === AGENT_INSTANCE ? 'The browser' : 'Chrome'} started again at ${clock(started)}, and tabs it restores get new ids`;
+      }
+    }
+  } else if (last) {
+    const drop = seen.drops.get(last.instance);
+    const crash = chromeCrashBetween(last.at, Date.now());
+    why = crash
+      ? `went when Chrome crashed at ${clock(crash)}, and ${last.profile} hasn't reconnected`
+      : `is out of reach: ${last.profile} ${drop && drop > last.at ? `disconnected at ${clock(drop)}` : "isn't connected"} (Chrome quit or crashed, or that profile's last window closed)`;
+  }
+  if (!why && last && seen.drops.get(last.instance) > last.at) why = `wasn't there when ${last.profile} came back after dropping at ${clock(seen.drops.get(last.instance))}`;
+  // The same page in another tab: a restored copy, or one opened since.
+  let also = '';
+  // Only in the profile it was in: the same address in another profile is
+  // another account's page (a work Gmail and a personal one), and not a copy.
+  const home = last && profiles.get(last.instance);
+  if (last?.url && home) {
+    const tabs = await call(home, 'tabs', {}, 5_000).catch(() => []);
+    const same = tabs.filter((t) => t.tabId !== tabId && bareUrl(t.url) === last.url);
+    if (same.length) {
+      also = ` The same page is open in ${last.profile} in tab ${same.slice(0, 3).map((t) => t.tabId).join(', ')} now. If Chrome restored it, that may be this tab under its new id, but it may be one of the user's: snap it to check, and if it's yours, open the page again rather than claim a tab that may be theirs.`;
+    }
+  }
+  const head = why ? `${what} ${why}.` : `${what} has closed, or isn't in any connected profile.`;
+  return Object.assign(new Error(`${head}${also} browserbear tabs lists what's open`), { closed: true });
+}
 
 // The tab as its profile sees it right now: null if it has gone, undefined if
 // that can't be told (the profile's reconnecting, say).
@@ -376,6 +527,10 @@ const PICK_WAIT_MS = Number(process.env.BROWSERBEAR_PICK_WAIT_MS) || 10_000;
 
 const panel = createPanel({
   home: HOME, profiles: () => [...profiles.values()], call, mark: tabId => marks.get(tabId), log,
+  // beforeStill: the panel's stills keep the debugger on a tab, so one an agent
+  // woke and the user then dragged into their window loses its emulation first
+  // (Codex's review).
+  beforeStill: async (tabId) => unlessAgents(tabId, await whose(tabId)),
   // A pick puts a picker in the page, so it keeps to pages agents may work
   // in: one an agent opened (handed over or not) or one the user lent with
   // claim. The user's other tabs stay read-only, and a pick never claims one.
@@ -394,11 +549,13 @@ const panel = createPanel({
 // What the pill in an agent's tab says it's doing, per command.
 const USES = {
   snap: () => 'looking at the page',
-  click: ({ tab, ref }) => `clicking ${labelOf(tab, ref)}`,
+  click: ({ tab, ref, text }) => `clicking ${text && text !== true ? `"${redact(String(text)).slice(0, 40)}"` : labelOf(tab, ref)}`,
+  hover: () => 'pointing at something',
   type: () => 'typing',
   key: ({ key }) => `pressing ${key}`,
   goto: ({ url }) => `going to ${hostOf(url)}`,
   read: () => 'reading the page',
+  secret: () => 'saving a key to a file',
   shot: () => 'taking a screenshot',
   eval: () => 'running a script',
   cdp: () => 'working',
@@ -425,9 +582,8 @@ function hostOf(url) {
 }
 
 const state = (tabId) => {
-  // frames: the tab's cross-origin iframes by targetId, as loadFrames last saw
-  // them; objects: which frame a remote object id came from (objectId -> targetId).
-  if (!tabState.has(tabId)) tabState.set(tabId, { refs: new RefMap(), last: null, dialog: null, frames: new Map(), objects: new Map() });
+  // frames: the tab's cross-origin iframes by targetId, as loadFrames last saw them.
+  if (!tabState.has(tabId)) tabState.set(tabId, { refs: new RefMap(), last: null, dialog: null, frames: new Map() });
   return tabState.get(tabId);
 };
 
@@ -447,21 +603,41 @@ const splitNode = (node) => {
   return { frame: node.slice(0, i), id: Number(node.slice(i + 1)) };
 };
 
+// Remote objects made in a cross-origin frame live in its process, so later
+// commands on them have to go there too. From Chrome 159 object ids are only
+// unique within a process (the page and a frame can both have "0.1.1"), so a
+// lookup by id alone sent the page's objects to the frame. Instead, an object
+// from a frame is handed out as "<frame targetId>@<objectId>", like nodes
+// above, and cdp unwraps it. Chrome's ids never have an "@" in them.
+const frameObject = (frame, id) => `${frame}@${id}`;
+const splitObject = (id) => {
+  const i = typeof id === 'string' ? id.lastIndexOf('@') : -1;
+  return i < 0 ? { frame: null, id } : { frame: id.slice(0, i), id: id.slice(i + 1) };
+};
+
 // `frame` says which iframe a command without a node or object in it is for.
 async function cdp(tabId, method, params, timeoutMs = CDP_WAIT_MS, frame = null) {
   const p = await ownerOf(tabId);
-  const s = state(tabId);
   if (inFrame(params?.backendNodeId)) {
     const n = splitNode(params.backendNodeId);
     frame = n.frame;
     params = { ...params, backendNodeId: n.id };
-  } else if (!frame && params?.objectId) {
-    frame = s.objects.get(params.objectId) || null;
+  } else if (params?.objectId || params?.arguments) {
+    // callFunctionOn's arguments can be objects too. They all have to live
+    // where its target does: as ids repeat across processes, unwrapping a
+    // mix and sending it to one session would quietly act on some other
+    // object there. An untagged id is the page's, or the frame passed in.
+    const ids = [params.objectId, ...(Array.isArray(params.arguments) ? params.arguments.map((a) => a?.objectId) : [])].filter(Boolean);
+    const homes = new Set(ids.map((id) => splitObject(id).frame || frame));
+    if (homes.size > 1) throw new Error(`BrowserBear bug: ${method} was given objects from different frames of tab ${tabId}`);
+    if (homes.size) frame = [...homes][0];
+    params = { ...params, ...(params.objectId ? { objectId: splitObject(params.objectId).id } : {}) };
+    if (Array.isArray(params.arguments)) params.arguments = params.arguments.map((a) => (a?.objectId ? { ...a, objectId: splitObject(a.objectId).id } : a));
   }
   try {
     if (!frame) return await send(p, tabId, method, params, timeoutMs);
     const result = await sendToFrame(p, tabId, frame, method, params, timeoutMs);
-    noteObjects(s, frame, result);
+    markObjects(frame, result);
     return result;
   } catch (e) {
     // A ref from before the tab went to another page, which Chrome only
@@ -476,7 +652,7 @@ async function cdp(tabId, method, params, timeoutMs = CDP_WAIT_MS, frame = null)
     if (/URL of different extension/.test(e.message)) throw new Error(`${describe(p)} is running older BrowserBear extension code, which can't clear another extension's frame out of tab ${tabId}. The page itself is fine; browserbear reload, then try again`);
     // Chrome's "No tab with given id" reads like a BrowserBear bug. What it means
     // is the page closed, usually by itself: a sign-in popup that's finished.
-    if (/no tab with (given )?id/i.test(e.message)) throw Object.assign(new Error(closedMessage(tabId)), { closed: true });
+    if (/no tab with (given )?id/i.test(e.message)) throw await goneError(tabId);
     if (!/Cannot attach to this target/.test(e.message)) throw e;
     throw await refusal(p, tabId);
   }
@@ -486,7 +662,13 @@ async function cdp(tabId, method, params, timeoutMs = CDP_WAIT_MS, frame = null)
 // browser), as targetId -> { sessionId, url, parent targetId or null }. An
 // extension from before frames gives none, which is how pages looked before.
 async function loadFrames(tabId) {
-  const got = await call(await ownerOf(tabId), 'frames', { tabId }).catch(() => []);
+  // A cut-off that lasts is an error, not a page with no frames: snap would
+  // quietly leave out a payments form.
+  const p = await ownerOf(tabId);
+  const got = await whileCutOff(tabId, () => call(p, 'frames', { tabId })).catch((e) => {
+    if (e.cutOff) throw e;
+    return [];
+  });
   const list = Array.isArray(got) ? got : [];
   const bySession = new Map(list.map((f) => [f.sessionId, f.targetId]));
   const frames = new Map(list.map((f) => [f.targetId, { sessionId: f.sessionId, url: f.url, parent: (f.parent && bySession.get(f.parent)) || null }]));
@@ -496,29 +678,36 @@ async function loadFrames(tabId) {
 
 async function sendToFrame(p, tabId, frame, method, params, timeoutMs) {
   let f = state(tabId).frames.get(frame);
-  for (let tries = 0; ; tries++) {
-    if (!f) f = (await loadFrames(tabId)).get(frame);
-    if (!f) throw new Error(`that ref is in a frame tab ${tabId} no longer has; snap ${tabId} for fresh refs`);
-    try {
-      return await call(p, 'cdp', { tabId, method, params, sessionId: f.sessionId }, timeoutMs);
-    } catch (e) {
-      // The extension detaches after 30 s idle, which ends the frame's session
-      // too; asking for frames again gives the same frame a new one.
-      if (tries || !/session/i.test(e.message)) throw e;
-      f = null;
+  let renewed = false;
+  // Cut off (see send()): attaching again gives every frame a new session, so
+  // each try asks for the frames afresh.
+  return whileCutOff(tabId, async () => {
+    for (;;) {
+      if (!f) f = (await loadFrames(tabId)).get(frame);
+      if (!f) throw new Error(`that ref is in a frame tab ${tabId} no longer has; snap ${tabId} for fresh refs`);
+      try {
+        return await call(p, 'cdp', { tabId, method, params, sessionId: f.sessionId }, timeoutMs);
+      } catch (e) {
+        // The extension detaches after 30 s idle, which ends the frame's session
+        // too; asking for frames again gives the same frame a new one.
+        f = null;
+        if (renewed || CUT_OFF.test(e.message) || !/session/i.test(e.message)) throw e;
+        renewed = true;
+      }
     }
-  }
+  });
 }
 
-// Remote objects made in a frame live there, so later commands on them
-// (callFunctionOn with an objectId) have to go there too.
-function noteObjects(s, frame, result, depth = 0) {
+// Tags each object id in a frame's reply with the frame (see frameObject).
+// A RemoteObject (it has a type) gets its objectId tagged, but its value is
+// the page's own data returned by value, which may well have an "objectId"
+// key of its own, so it isn't gone into. A property descriptor's value is a
+// RemoteObject, and has no type of its own, so that one is.
+function markObjects(frame, result, depth = 0) {
   if (!result || typeof result !== 'object' || depth > 4) return;
-  if (typeof result.objectId === 'string') {
-    if (s.objects.size > 5000) s.objects.clear();
-    s.objects.set(result.objectId, frame);
-  }
-  for (const v of Array.isArray(result) ? result : Object.values(result)) noteObjects(s, frame, v, depth + 1);
+  const remote = !Array.isArray(result) && typeof result.type === 'string';
+  if (remote && typeof result.objectId === 'string' && !result.objectId.includes('@')) result.objectId = frameObject(frame, result.objectId);
+  for (const [k, v] of Object.entries(result)) if (!(remote && k === 'value')) markObjects(frame, v, depth + 1);
 }
 
 // Brings a frame on screen, outermost iframe first, so a person watching
@@ -558,14 +747,66 @@ async function refusal(p, tabId) {
   return Object.assign(new Error(`${why}. ${wayOut(tabId)}`), { refused: true });
 }
 
-async function send(p, tabId, method, params, timeoutMs) {
+// Chrome shows one "BrowserBear started debugging this browser" bar for the
+// extension across every profile (it's keyed by extension id), and closes it the
+// moment any tab can't take it, which detaches every BrowserBear session there is
+// with canceled_by_user. Another profile's window opening did that, so each
+// attach was cut off as it was made, for a minute at a time (Zoho, 17 Nov 2026:
+// every burst of those in the log follows the cannstudios profile opening).
+// "Not attached" means the command never reached the page, so it's safe to send
+// again; the extension attaches afresh on the next one, as its onDetach forgot
+// the old session.
+const CUT_OFF = /Debugger is not attached/;
+const CUT_OFF_WAIT_MS = Number(process.env.BROWSERBEAR_CUT_OFF_WAIT_MS) || 20_000;
+
+// The budget is for being cut off, not for the command: one that gets in on
+// the last try still has its own timeout.
+// Once a command has waited the whole budget, the ones after it (and the
+// looks that shrug off errors) fail at once until one gets in: a type, with
+// its several looks before it types, added up to 80 s of waits (Codex's review).
+async function whileCutOff(tabId, attempt) {
+  const s = state(tabId);
+  const wait = s.gaveUpAt && Date.now() - s.gaveUpAt < CUT_OFF_WAIT_MS ? 0 : CUT_OFF_WAIT_MS;
+  // Each try is an attach Chrome cuts off again. Spaced out, so a cut-off
+  // that lasts doesn't mean two attaches a second for as long as it does: on
+  // 19 Nov 2026 Chrome crashed after about 200 of those in three minutes.
+  // Whether they were why isn't known, but they bought nothing.
+  for (let until = Date.now() + wait, pause = 500; ; pause = Math.min(pause * 2, 2_000)) {
+    try {
+      const result = await attempt();
+      s.gaveUpAt = null;
+      return result;
+    } catch (e) {
+      if (!CUT_OFF.test(e.message)) throw e;
+      if (Date.now() >= until) {
+        if (wait) s.gaveUpAt = Date.now();
+        throw cutOffError(tabId, e);
+      }
+      await sleep(Math.min(pause, Math.max(0, until - Date.now())));
+    }
+  }
+}
+
+const send = (p, tabId, method, params, timeoutMs) => whileCutOff(tabId, () => sendOnce(p, tabId, method, params, timeoutMs));
+
+// cutOff: the waits for a page to load or draw stop at this rather than wait
+// out the same 20 s again.
+function cutOffError(tabId, e) {
+  const why = state(tabId).cutOffAt
+    ? `Chrome kept cutting BrowserBear's debugger off from tab ${tabId} as it attached (canceled_by_user, for ${Math.round(CUT_OFF_WAIT_MS / 1000)} s). Chrome does that to every BrowserBear session when one of its windows can't show the "started debugging this browser" bar, usually another Chrome profile's window that has just opened`
+    : `BrowserBear's debugger kept losing tab ${tabId} (${e.message}) for ${Math.round(CUT_OFF_WAIT_MS / 1000)} s`;
+  return Object.assign(new Error(`${why}. The page itself is fine and it usually clears within a minute: try again shortly, or close any Chrome window that's just opened`), { cutOff: true });
+}
+
+async function sendOnce(p, tabId, method, params, timeoutMs) {
   // Input has its own short wait, where running out means "probably landed".
   if (method.startsWith('Input.')) return call(p, 'cdp', { tabId, method, params }, timeoutMs);
   // Browser-side recovery must still work when the page's JavaScript is stuck.
   const recovery = /^(Page\.(getNavigationHistory|navigate|handleJavaScriptDialog)$|Emulation\.(clearDeviceMetricsOverride|setFocusEmulationEnabled)$|Target\.getTargetInfo$)/.test(method);
   if (state(tabId).stuck && !recovery) await stillStuck(p, tabId);
   try {
-    return await call(p, 'cdp', { tabId, method, params }, timeoutMs);
+    // timeoutMs too, for the agents' browser, whose own wait is otherwise 30 s.
+    return await call(p, 'cdp', { tabId, method, params, timeoutMs }, timeoutMs);
   } catch (e) {
     if (!e.timedOut) throw e;
     return unstick(p, tabId, method, params, e);
@@ -613,7 +854,7 @@ const stuckError = (tabId, url) =>
   Object.assign(
     new Error(
       url
-        ? `tab ${tabId}'s page isn't answering: Chrome is fine, but the page's own scripts are stuck or flat out (a live chart can do this). Try again in a bit, or open it fresh in a new tab: browserbear open ${url}`
+        ? `tab ${tabId}'s page isn't answering: Chrome is fine, but the page's own scripts are stuck or flat out (a live chart can do this). Try again in a bit, or close it and open the page fresh in a new tab: browserbear close ${tabId}; browserbear open ${url}`
         // Never got as far as a page at all: its renderer didn't start.
         : `tab ${tabId} never got a page to load in, so the browser couldn't start one for it; close it and open the page again in a new tab: browserbear close ${tabId}; browserbear open <url>`,
     ),
@@ -637,12 +878,32 @@ const pageAnswers = (p, tabId) =>
 async function hitsTarget(tabId, backendNodeId, at) {
   // In a frame, asked of the frame.
   const { frame, id } = inFrame(backendNodeId) ? splitNode(backendNodeId) : { frame: null, id: backendNodeId };
-  const hit = await cdp(tabId, 'DOM.getNodeForLocation', { x: Math.round(at.x), y: Math.round(at.y), ignorePointerEventsNone: true }, undefined, frame).catch(() => null);
+  // getNodeForLocation takes a point on the page, not in the window, so a
+  // scrolled page's point is moved by its scroll. Without that, the check
+  // looked at whatever was a scroll's height above, called it on top, and
+  // turned real clicks into script clicks (17 Nov).
+  const metrics = await cdp(tabId, 'Page.getLayoutMetrics', {}, PROBE_MS, frame).catch(() => null);
+  const { pageX = 0, pageY = 0 } = metrics?.cssVisualViewport || {};
+  const hit = await cdp(tabId, 'DOM.getNodeForLocation', { x: Math.round(at.x + pageX), y: Math.round(at.y + pageY), ignorePointerEventsNone: false }, undefined, frame).catch(() => null);
   if (!hit?.backendNodeId) return { ok: false, what: 'nothing' };
   if (hit.backendNodeId === id) return { ok: true };
+  // Only what takes clicks: ignorePointerEventsNone: true means hit-test
+  // pointer-events: none too, and so it found the Cloud console dialog's
+  // see-through ::before border over AI Studio's payment form (19 Nov).
+  // A pseudo-element that is hit stands for the element it belongs to: Chrome
+  // resolves one into no world the page's own objects share, and the check
+  // below then failed with "Argument should belong to the same JavaScript
+  // world as target object".
+  let hitId = hit.backendNodeId;
+  const hitNode = (await cdp(tabId, 'DOM.describeNode', { backendNodeId: frameNode(frame, hitId) }).catch(() => null))?.node;
+  if (hitNode?.pseudoType) {
+    hitId = await pseudoOwner(tabId, frame, hitId);
+    if (!hitId) return { ok: false, what: `a ::${hitNode.pseudoType} the page has since removed` };
+    if (hitId === id) return { ok: true };
+  }
   const [{ object: target }, { object: top }] = await Promise.all([
     cdp(tabId, 'DOM.resolveNode', { backendNodeId }),
-    cdp(tabId, 'DOM.resolveNode', { backendNodeId: frameNode(frame, hit.backendNodeId) }),
+    cdp(tabId, 'DOM.resolveNode', { backendNodeId: frameNode(frame, hitId) }),
   ]);
   const { result } = await cdp(tabId, 'Runtime.callFunctionOn', {
     objectId: target.objectId,
@@ -650,11 +911,36 @@ async function hitsTarget(tabId, backendNodeId, at) {
     functionDeclaration: `function (top) {
       const el = top.nodeType === 1 ? top : top.parentElement;
       if (this === el || this.contains(el)) return '';
+      // A label that's pointer-events: none (a button's text, which --text
+      // finds) is never hit; its button is, and gets the click as a person's would.
+      if (el.contains(this) && getComputedStyle(this).pointerEvents === 'none') return '';
       return (el.getAttribute('aria-label') || el.tagName.toLowerCase()) + (el.id ? '#' + el.id : '');
     }`,
     returnByValue: true,
+  }).catch((e) => {
+    // Anything else from another world (a document of its own in the frame)
+    // isn't the target, so it gets a script click rather than an error.
+    if (/same JavaScript world/.test(e.message)) return { result: { value: 'something in another document' } };
+    throw e;
   });
   return result.value ? { ok: false, what: result.value } : { ok: true };
+}
+
+// The element a pseudo-element belongs to, from the frame's whole tree, as
+// Chrome tells a pseudo-element's node nothing of its parent.
+async function pseudoOwner(tabId, frame, pseudo) {
+  const { root } = await cdp(tabId, 'DOM.getDocument', { depth: -1, pierce: true }, undefined, frame);
+  // Pseudo-elements can have their own (::before::marker).
+  const holds = (n) => n.pseudoElements?.some((x) => x.backendNodeId === pseudo || holds(x));
+  const find = (n) => {
+    if (holds(n)) return n.backendNodeId;
+    for (const c of [...(n.children || []), ...(n.shadowRoots || []), ...(n.contentDocument ? [n.contentDocument] : [])]) {
+      const got = find(c);
+      if (got) return got;
+    }
+    return null;
+  };
+  return find(root);
 }
 
 const within = async (tabId, backendNodeId, selector) => {
@@ -746,17 +1032,103 @@ async function inProcessFileInputs(tabId, id, doc) {
 // attached, and the extension detaches after 30 s idle, so it's checked before
 // every look. Only agents' tabs: one of your own pages thinking it has focus
 // could, say, mark your messages read.
-async function wake(tabId) {
-  if (state(tabId).dialog) return;
-  const visibility = await evaluate(tabId, 'document.visibilityState').catch(unlessStuck);
-  if (visibility !== 'hidden') return;
-  if (!bearTabs.has(tabId)) {
-    const tab = (await call(await ownerOf(tabId), 'tabs')).find((t) => t.tabId === tabId);
-    if (!tab?.agent) return;
+//
+// Hidden also means Chrome throttles the page's timers (once a second, then
+// once a minute after 5 minutes), and single-page apps render on timers:
+// YouTube Studio took a minute a page in a tab behind another, 8 s in front
+// (17 Nov). Focus emulation lifts that too, but only while the debugger is
+// attached, so every command on a tab wakes it first (onClientMessage), not
+// just the looks: an eval loop polling for a table never got woken.
+// Returns true when the tab is hidden and left so (not the agent's).
+// draw: false skips waiting for what it held back, for commands that act
+// rather than look: a click held up to 6 s behind a busy page could miss
+// what it was for (Codex's review). The snapshot after it waits instead.
+async function wake(tabId, { draw = true, owner } = {}) {
+  // Whose it is now, not whether an agent once opened it: one dragged into
+  // the user's own window, or handed to them, is theirs (Codex's review).
+  // Not knowing (the tab list didn't have it yet) means not emulating, rather
+  // than failing the command over it.
+  owner ??= await whose(tabId).catch(() => ({ who: null }));
+  const look = () => evaluate(tabId, 'document.visibilityState').catch(unlessStuck);
+  if (!agentsNow(owner)) {
+    // Off every time, not just when BrowserBear remembers turning it on: a
+    // restarted service forgets, and the debugger can outlive it (Codex's
+    // review). Before the look, which emulation would answer "visible".
+    await unlessAgents(tabId, owner, { always: true });
+    // A JS dialog freezes the page, so there's no looking until it's answered.
+    return !state(tabId).dialog && (await look()) === 'hidden';
   }
-  await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
-  await drawn(tabId); // what it held back
+  if (state(tabId).dialog || (await look()) !== 'hidden') return false;
+  await emulateFocus(tabId);
+  if (draw) await drawn(tabId); // what it held back
+  return false;
 }
+
+// whose() counts a tab as the agent's on the word of an extension too old to
+// say (no bear field); an explicit agent: false never is (Codex's review).
+const agentsNow = (owner) => owner.who === 'agent' && owner.t.agent !== false;
+// Tabs BrowserBear has turned focus emulation on in, so that one which has
+// since become the user's (dragged into their window mid-loop) has it turned
+// off before the next command, even one refused for being on their tab.
+const emulated = new Set();
+async function emulateFocus(tabId) {
+  await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+  emulated.add(tabId);
+}
+async function unlessAgents(tabId, owner, { always = false } = {}) {
+  if (agentsNow(owner) || !(always || emulated.has(tabId))) return;
+  // Forgotten only once it's really off, so a failed try is tried again.
+  await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false }).then(
+    () => emulated.delete(tabId),
+    () => {},
+  );
+}
+
+// Commands that wake the tab before they run. snap, read, shot and open wake
+// it themselves as well, at the point they look. goto is handled apart, in
+// onClientMessage. show brings it forward anyway; dialog and fill work on a
+// page that's waiting on them.
+// Keys in well-known formats, blanked in everything BrowserBear prints, so
+// one a page shows (AI Studio after "Show key") doesn't land in the agent's
+// transcript through a snap, click diff, read or eval. browserbear secret
+// saves one to a file instead. Screenshots still show them.
+const KEY_FORMATS = [
+  /AIza[0-9A-Za-z_-]{35}/g, // Google
+  // Google's newer Gemini keys (AI Studio, 19 Nov 2026): "AQ." and about 50
+  // more. Long and unbroken, so "FAQ." and the like don't count.
+  /(?<![A-Za-z0-9._-])AQ\.[A-Za-z0-9_-][A-Za-z0-9._-]{38,}[A-Za-z0-9_-]/g, // not a full stop after it
+  /(?<![A-Za-z0-9])sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g, // Anthropic, OpenAI and others
+  /(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g, // Stripe
+  /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}/g, // GitHub
+  /(?<![A-Za-z0-9])xox[abposr]-[A-Za-z0-9-]{10,}/g, // Slack
+  /(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])/g, // AWS
+];
+// The start of one, cut short where a long name is clipped with "…".
+const KEY_CLIPPED = /(?:AIza|(?<![A-Za-z0-9._-])AQ\.|(?<![A-Za-z0-9])(?:sk-|(?:sk|rk)_(?:live|test)_|gh[pousr]_|github_pat_|xox[abposr]-)|(?<![A-Z0-9])AKIA)[A-Za-z0-9._-]{4,}(?=…)/g;
+const redactText = (text) =>
+  // Clipped ones first: a long key cut short can still look whole, and its
+  // "end" would be from the middle (Codex's review).
+  KEY_FORMATS.reduce((t, re) => t.replace(re, (k) => `[a key ending ${k.slice(-4)}; browserbear secret saves it to a file]`), text.replace(KEY_CLIPPED, '[part of a key]'));
+// Strings anywhere in a reply: eval of an object, a raw cdp result (Codex's review).
+const redact = (v, depth = 0) => {
+  if (typeof v === 'string') return redactText(v);
+  if (!v || typeof v !== 'object') return v;
+  if (depth > 50) return '[too deep to show]';
+  if (Array.isArray(v)) return v.map((x) => redact(x, depth + 1));
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [redactText(k), redact(x, depth + 1)]));
+};
+
+// A field's value, or an element's text.
+const READ_SECRET = `function () {
+  const el = this.nodeType === 1 ? this : this.parentElement;
+  if (el.matches('input, textarea, select')) return el.value;
+  return el.innerText ?? el.textContent;
+}`;
+
+const WAKES = new Set(['secret', 'eval', 'click', 'hover', 'type', 'key', 'upload', 'snap', 'read', 'shot']);
+const LOOKS_FIRST = new Set(['snap', 'read', 'shot']);
+const hiddenNote = (tabId) =>
+  `note: tab ${tabId} is hidden (behind another tab or window), so Chrome slows its timers and pages that draw on them (YouTube Studio's analytics) can take a minute to fill in. It's one of the user's own tabs, so BrowserBear doesn't make it think it's in front; browserbear show ${tabId} brings it forward in its window.`;
 
 // Loaded isn't drawn: an app like YouTube Studio fetches and draws its
 // reports for another 2-3 s after readyState is complete, and a read straight
@@ -806,7 +1178,7 @@ async function documents(tabId) {
   };
   await Promise.all(
     [null, ...oopifs.keys()].map(async (session) => {
-      const tree = await cdp(tabId, 'Page.getFrameTree', {}, PROBE_MS, session).then((r) => r.frameTree, () => null);
+      const tree = await cdp(tabId, 'Page.getFrameTree', {}, PROBE_MS, session).then((r) => r.frameTree, unlessCutOff);
       if (tree) walk(tree, session, session);
     }),
   );
@@ -859,7 +1231,9 @@ async function frameShown(tabId, id, d, docs) {
       parent,
     );
     return result?.value !== false;
-  } catch {
+  } catch (e) {
+    // Cut off isn't a slow parent: read would leave the frame's text out.
+    if (e.cutOff) throw e;
     return true;
   }
 }
@@ -874,13 +1248,70 @@ async function frameTrees(tabId) {
     [...docs].map(async ([id, d]) => {
       // A short wait: one stuck ad frame mustn't hold up a look at the page.
       [d.nodes, d.owner, d.files] = await Promise.all([
-        cdp(tabId, 'Accessibility.getFullAXTree', d.inProcess ? { frameId: id } : {}, PROBE_MS, d.session).then((r) => r.nodes, () => null),
-        cdp(tabId, 'DOM.getFrameOwner', { frameId: id }, PROBE_MS, sessionOf(d.parent)).then((r) => r.backendNodeId, () => null),
+        cdp(tabId, 'Accessibility.getFullAXTree', d.inProcess ? { frameId: id } : {}, PROBE_MS, d.session).then((r) => r.nodes, unlessCutOff),
+        cdp(tabId, 'DOM.getFrameOwner', { frameId: id }, PROBE_MS, sessionOf(d.parent)).then((r) => r.backendNodeId, unlessCutOff),
         d.inProcess ? inProcessFileInputs(tabId, id, d) : fileInputs(tabId, id, PROBE_MS),
       ]);
     }),
   );
   return docs;
+}
+
+// Drawn elements with no role of their own that the page handles clicks on,
+// for snapshot.mjs's compact to list as "clickable" (see there for why).
+// DOMSnapshot gives the lot in one call: isClickable is Chrome's own "has a
+// click, mousedown or mouseup listener, or is a link", and cursor: pointer
+// catches pages that listen once on the document (jQuery's delegated
+// handlers) instead. cursor is inherited, so only where it starts counts.
+// The tab's own process only: a cross-origin frame's controls come from its tree.
+async function clickables(tabId) {
+  const out = new Map();
+  const snap = await cdp(tabId, 'DOMSnapshot.captureSnapshot', { computedStyles: ['cursor', 'visibility'] }, PROBE_MS).catch(() => null);
+  if (!Array.isArray(snap?.documents)) return out;
+  const str = (i) => (i >= 0 ? snap.strings[i] : '');
+  for (const d of snap.documents) {
+    const n = d.nodes;
+    if (!n?.backendNodeId || !d.layout?.nodeIndex) continue;
+    const box = new Map(); // node index -> [cursor, visibility, width, height]
+    d.layout.nodeIndex.forEach((ni, li) => {
+      const [x, y, w, h] = d.layout.bounds[li];
+      box.set(ni, [str(d.layout.styles[li][0]), str(d.layout.styles[li][1]), w, h]);
+    });
+    const listens = new Set(n.isClickable?.index || []);
+    // The nearest ancestor that's drawn: one with display: contents has no box.
+    const drawnParent = (i) => {
+      for (let p = n.parentIndex[i]; p >= 0; p = n.parentIndex[p]) if (box.has(p)) return box.get(p);
+      return null;
+    };
+    const attrsOf = (i) => {
+      const attrs = {};
+      const a = n.attributes[i] || [];
+      for (let k = 0; k + 1 < a.length; k += 2) attrs[str(a[k])] = str(a[k + 1]);
+      return attrs;
+    };
+    // A label that opens a file input is already listed as that file-input.
+    const fileLabels = new Set();
+    const fileIds = new Set();
+    for (let i = 0; i < n.backendNodeId.length; i++) {
+      if (str(n.nodeName[i]) !== 'INPUT' || attrsOf(i).type?.toLowerCase() !== 'file') continue;
+      if (attrsOf(i).id) fileIds.add(attrsOf(i).id);
+      for (let p = n.parentIndex[i]; p >= 0; p = n.parentIndex[p]) if (str(n.nodeName[p]) === 'LABEL') fileLabels.add(p);
+    }
+    for (let i = 0; i < n.backendNodeId.length; i++) {
+      if (n.nodeType[i] !== 1) continue;
+      const b = box.get(i);
+      if (!b || b[1] === 'hidden' || !(b[2] > 0 && b[3] > 0)) continue;
+      const tag = str(n.nodeName[i]).toLowerCase();
+      if (tag === 'html' || tag === 'body') continue;
+      const pointerStarts = b[0] === 'pointer' && drawnParent(i)?.[0] !== 'pointer';
+      if (!listens.has(i) && !pointerStarts) continue;
+      const attrs = attrsOf(i);
+      if (tag === 'label' && (fileLabels.has(i) || fileIds.has(attrs.for))) continue;
+      const label = attrs['aria-label'] || attrs.title || attrs.alt || `${tag}${attrs.class ? '.' + attrs.class.trim().split(/\s+/)[0] : ''}`;
+      out.set(n.backendNodeId[i], { label });
+    }
+  }
+  return out;
 }
 
 async function snapshot(tabId, { full = false } = {}) {
@@ -889,7 +1320,7 @@ async function snapshot(tabId, { full = false } = {}) {
   if (s.dialog) return `tab ${tabId}\n${dialogLine(tabId, s.dialog)}`;
   await wake(tabId);
   await cdp(tabId, 'Page.enable');
-  const [{ nodes }, files, frames] = await Promise.all([cdp(tabId, 'Accessibility.getFullAXTree'), fileInputs(tabId), frameTrees(tabId)]);
+  const [{ nodes }, files, frames, clicks] = await Promise.all([cdp(tabId, 'Accessibility.getFullAXTree'), fileInputs(tabId), frameTrees(tabId), clickables(tabId)]);
   const masked = (await stillFilled(tabId)) || undefined;
   // Each cross-origin iframe's controls go where the iframe is in its parent,
   // numbered from the same refs as the page's own.
@@ -904,7 +1335,7 @@ async function snapshot(tabId, { full = false } = {}) {
     }
     const session = frame && frames.get(frame).session;
     const refs = session ? { ref: (id) => s.refs.ref(frameNode(session, id)) } : s.refs;
-    return compact(axNodes, refs, frame ? frames.get(frame).files : files, frame ? undefined : masked, inline);
+    return compact(axNodes, refs, frame ? frames.get(frame).files : files, frame ? undefined : masked, inline, session ? undefined : clicks);
   };
   const lines = linesFor(null, nodes);
   const out = full ? { full: true, text: lines.join('\n') } : diff(s.last, lines);
@@ -926,7 +1357,10 @@ const settle = () => sleep(SETTLE_MS);
 const MARK = `window.__browserbear = 'here'; addEventListener('beforeunload', () => { window.__browserbear = 'leaving'; }); true`;
 
 async function markPage(tabId) {
-  await evaluate(tabId, MARK).catch(() => {});
+  await evaluate(tabId, MARK).catch((e) => {
+    // Cut off already took its 20 s; the command after this would take another.
+    if (e.cutOff) throw e;
+  });
 }
 
 async function settleAfterAction(tabId, timeoutMs = 20_000) {
@@ -940,7 +1374,10 @@ async function settleAfterAction(tabId, timeoutMs = 20_000) {
     // Mid-navigation there may be no context to evaluate in yet.
     // Refused: it went to a warning page, which won't change by waiting, and
     // the snapshot after this says so.
-    const look = await evaluate(tabId, `[window.__browserbear ?? null, document.readyState]`).catch((e) => (e.refused ? ['here'] : null));
+    const look = await evaluate(tabId, `[window.__browserbear ?? null, document.readyState]`).catch((e) => {
+      if (e.cutOff) throw e;
+      return e.refused ? ['here'] : null;
+    });
     if (!look && (await tabNow(tabId)) === null) return; // it closed, which isn't going to load
     const [mark, ready] = look || ['leaving'];
     if (mark === 'here') break;
@@ -979,7 +1416,7 @@ async function lateEffect(tabId) {
 // so the note says what was seen and where to look.
 async function orClosed(tabId, act) {
   await ownerOf(tabId);
-  if ((await tabNow(tabId)) === null) throw new Error(closedMessage(tabId));
+  if ((await tabNow(tabId)) === null) throw await goneError(tabId);
   let sent = false;
   try {
     return await act(() => {
@@ -987,15 +1424,17 @@ async function orClosed(tabId, act) {
     });
   } catch (e) {
     // Chrome can say the session ended a moment before the tab leaves its list.
-    const looksClosed = /has closed|detached|not attached|target closed|no tab/i.test(e.message);
+    const looksClosed = e.closed || /has closed|detached|not attached|target closed|no tab/i.test(e.message);
     for (let i = looksClosed ? 5 : 1; i > 0; i--) {
       if ((await tabNow(tabId)) === null) {
+        // Worked out before its owner is forgotten below.
+        const gone = sent ? null : await goneError(tabId);
         tabState.delete(tabId);
         marks.closed(tabId);
         tabOwner.delete(tabId);
         bearTabs.delete(tabId);
         sentTo.delete(tabId);
-        if (!sent) throw new Error(closedMessage(tabId));
+        if (gone) throw gone;
         return `(tab ${tabId} closed straight after that, which is what a sign-in popup does when it has finished, so don't retry it. See whether the tab that opened it moved on: browserbear tabs lists what's open)`;
       }
       if (i > 1) await sleep(200);
@@ -1018,18 +1457,29 @@ async function center(tabId, backendNodeId) {
 // event on a background tab, 29 Oct), so: BrowserBear's own tabs are brought to the
 // front of BrowserBear's window; your tabs are never pulled forward behind your back,
 // and get a script click instead, which most sites accept.
-async function clickNode(tabId, backendNodeId, { script = false, sending = () => {} } = {}) {
+// hover: move the pointer onto it first and give the page a moment, for
+// elements that only work once they've been hovered (Zoho's campaign cards).
+async function clickNode(tabId, backendNodeId, { script = false, hover = false, sending = () => {} } = {}) {
   const p = await ownerOf(tabId);
   let tab = (await call(p, 'tabs')).find((t) => t.tabId === tabId);
   if (!tab?.active && bearTabs.has(tabId)) tab = await call(p, 'show', { tabId });
   if (script) {
     sending();
+    if (hover) await scriptHover(tabId, backendNodeId);
     await scriptClick(tabId, backendNodeId);
     return '(script click, as asked)';
   }
-  const at = tab?.active ? await center(tabId, backendNodeId) : null;
+  let at = tab?.active ? await center(tabId, backendNodeId) : null;
+  if (at && hover) {
+    sending();
+    await moveTo(tabId, backendNodeId, at).catch(() => {});
+    await sleep(HOVER_MS);
+    // Hovering can move things about (a revealed button pushing its row).
+    at = await center(tabId, backendNodeId);
+  }
   if (!at) {
     sending();
+    if (hover) await scriptHover(tabId, backendNodeId);
     await scriptClick(tabId, backendNodeId);
     return tab?.active ? '' : `(tab ${tabId} is in the background, so that was a script click; browserbear show ${tabId} brings it forward for a real one)`;
   }
@@ -1058,6 +1508,319 @@ async function clickNode(tabId, backendNodeId, { script = false, sending = () =>
   }
   return '';
 }
+
+const HOVER_MS = 300;
+
+// The pointer onto a node, as the user's mouse would be. In a cross-origin
+// frame, sent to the frame at its own coordinates, as clicks are.
+function moveTo(tabId, backendNodeId, at) {
+  const frame = inFrame(backendNodeId) ? splitNode(backendNodeId).frame : null;
+  return cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y }, INPUT_WAIT_MS, frame);
+}
+
+// What a page's own handlers see of a hover, for a tab that can't take real
+// input. CSS :hover doesn't follow, so a button shown by CSS stays hidden.
+const SCRIPT_HOVER = `function () {
+  const o = { bubbles: true, cancelable: true, composed: true, view: window };
+  const p = { ...o, pointerType: 'mouse', isPrimary: true };
+  this.dispatchEvent(new PointerEvent('pointerover', p));
+  this.dispatchEvent(new PointerEvent('pointerenter', { ...p, bubbles: false }));
+  this.dispatchEvent(new MouseEvent('mouseover', o));
+  this.dispatchEvent(new MouseEvent('mouseenter', { ...o, bubbles: false }));
+  this.dispatchEvent(new PointerEvent('pointermove', p));
+  this.dispatchEvent(new MouseEvent('mousemove', o));
+}`;
+
+async function scriptHover(tabId, backendNodeId) {
+  const { object } = await cdp(tabId, 'DOM.resolveNode', { backendNodeId });
+  await cdp(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: SCRIPT_HOVER });
+}
+
+// A real hover where the tab can take one (see clickNode), else a script one.
+async function hoverNode(tabId, backendNodeId, sending = () => {}) {
+  const p = await ownerOf(tabId);
+  let tab = (await call(p, 'tabs')).find((t) => t.tabId === tabId);
+  if (!tab?.active && bearTabs.has(tabId)) tab = await call(p, 'show', { tabId });
+  const at = tab?.active ? await center(tabId, backendNodeId) : null;
+  sending();
+  if (at) {
+    try {
+      await moveTo(tabId, backendNodeId, at);
+    } catch (e) {
+      if (!/timed out/.test(e.message)) throw e;
+    }
+    return '';
+  }
+  await scriptHover(tabId, backendNodeId);
+  return tab?.active
+    ? '(it has no box to point at, so that was a script hover)'
+    : `(tab ${tabId} is in the background, so that was a script hover, which doesn't set CSS :hover; browserbear show ${tabId} brings it forward for a real one)`;
+}
+
+// Finds what click and hover were pointed at by --css or --text rather than a
+// ref, for controls a snapshot can't name. Zoho Campaigns (17 Nov): an agent
+// fell back to eval'd mouse events for divs, a hover-revealed button and
+// <a title=Edit> icons, and some of those clicks silently did nothing.
+// Returns [element, the nearest drawn ancestor of a hidden one, JSON info].
+// Open shadow roots are searched too, and iframes by resolveTarget, which
+// runs this in each one.
+const FIND = `function (css, text, nth, peek) {
+  const tidy = (s) => String(s ?? '').replace(/\\s+/g, ' ').trim();
+  const norm = (s) => tidy(s).toLowerCase();
+  const all = (root, sel) => {
+    const out = [...root.querySelectorAll(sel)];
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...all(el.shadowRoot, sel));
+    return out;
+  };
+  const up = (el) => el.parentElement || el.getRootNode().host || null;
+  const drawn = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  };
+  const clip = (t, n) => (t.length > n ? t.slice(0, n - 1) + '…' : t);
+  const said = (el) => [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('alt'), ['submit', 'button', 'reset'].includes(el.type) ? el.value : null].map(tidy).filter(Boolean);
+  const names = (el) => said(el).map(norm);
+  // Which one it is: its own words, and those of the nearest thing around
+  // it that says more (its row, its card), since the matches all say the same.
+  const describe = (el) => {
+    let d = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\\s+/)[0] : '');
+    const own = said(el)[0] || '';
+    if (own) d += ' "' + clip(own, 40) + '"';
+    for (let a = up(el), i = 0; a && a !== document.body && i < 6; a = up(a), i++) {
+      const ctx = tidy(a.innerText);
+      if (ctx && ctx !== own) {
+        d += ' in "' + clip(ctx, 50) + '"';
+        break;
+      }
+    }
+    return d;
+  };
+  // Whether a holds b, across shadow roots (contains() stops at them).
+  const holds = (a, b) => {
+    for (let x = b; x; x = up(x)) if (x === a) return true;
+    return false;
+  };
+  // Only the innermost of a nest that all match, as <div><p>Save</p></div> do.
+  // One walk up from each, not every pair: a table of 10,000 "Edit"s would
+  // stall the page (Codex's review, 17 Nov).
+  const innermost = (els) => {
+    const outer = new Set();
+    for (const el of els) for (let a = up(el); a; a = up(a)) outer.add(a);
+    return els.filter((el) => !outer.has(el));
+  };
+  // Drawn ones first, so <button aria-label=Delete> isn't passed over for a
+  // hidden tooltip inside it that also says "Delete" (Codex's review).
+  const pick = (els) => {
+    const shown = els.filter(drawn);
+    return shown.length ? { els: innermost(shown), hidden: false } : { els: innermost(els), hidden: true };
+  };
+  let found;
+  let what;
+  if (css) {
+    what = 'the selector "' + css + '"';
+    try {
+      found = pick(all(document, css));
+    } catch (e) {
+      return [null, null, JSON.stringify({ error: '"' + css + '" is not a CSS selector that works: ' + e.message })];
+    }
+  } else {
+    what = 'the text "' + text + '"';
+    const want = norm(text);
+    const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'LINK', 'HTML', 'BODY']);
+    // textContent first: it's cheaper than innerText, which lays the text out.
+    const attrs = (el) => ['aria-label', 'title', 'alt'].some((a) => norm(el.getAttribute(a)).includes(want)) || norm(el.value).includes(want);
+    // Without spaces, as layout adds some textContent hasn't got (a <br>).
+    const squash = (t) => norm(t).replace(/ /g, '');
+    const els = all(document, '*').filter((el) => !skip.has(el.tagName) && (squash(el.textContent).includes(squash(want)) || attrs(el)));
+    found = pick(els.filter((el) => names(el).includes(want)));
+    // Nothing says exactly that: then anything with it in, innermost first.
+    if (!found.els.length) found = pick(els.filter((el) => names(el).some((n) => n.includes(want))));
+  }
+  // For --reveal: whether a drawn match is there already. Errors above (a bad
+  // selector) still come back as errors, so nothing gets clicked over them.
+  if (peek) return [null, null, JSON.stringify({ shown: found.els.length > 0 && !found.hidden, none: !found.els.length })];
+  // none: so resolveTarget knows to look in the page's iframes next.
+  if (!found.els.length) return [null, null, JSON.stringify({ error: 'nothing in the page matches ' + what, none: true })];
+  let pool = found.els;
+  const hidden = found.hidden;
+  if (!hidden) {
+    // Under a dialog or overlay, only what's on top can be clicked: the
+    // dialog's own "Delete", not the row's behind it. Hit-tested through
+    // shadow roots, where elementFromPoint only gives the host.
+    const at = (x, y) => {
+      let hit = document.elementFromPoint(x, y);
+      while (hit?.shadowRoot) {
+        const inner = hit.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      return hit;
+    };
+    // Whether what's over a match is a backdrop over the whole page, as a
+    // modal puts up, rather than a sticky header or a tooltip over one row.
+    const backdrop = (el, hit) => {
+      for (let a = hit; a && !holds(a, el); a = up(a)) {
+        if (a.nodeType !== 1) continue;
+        // Only the part on screen: a tall side panel isn't a backdrop.
+        const r = a.getBoundingClientRect();
+        const w = Math.min(r.right, innerWidth) - Math.max(r.left, 0);
+        const h = Math.min(r.bottom, innerHeight) - Math.max(r.top, 0);
+        if (w > 0 && h > 0 && w * h >= 0.9 * innerWidth * innerHeight) return true;
+      }
+      return false;
+    };
+    const onScreen = [];
+    let behindBackdrop = false;
+    for (const el of pool) {
+      const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue;
+      const hit = at(x, y);
+      if (!hit || holds(el, hit) || holds(hit, el)) onScreen.push(el);
+      else if (backdrop(el, hit)) behindBackdrop = true;
+    }
+    // Behind a backdrop, so what's off screen is behind it too. Anything less
+    // leaves every match in, and two is an error rather than a guess at the
+    // one in view: a wrong guess could delete the wrong row (Codex's review).
+    if (behindBackdrop && onScreen.length) pool = onScreen;
+    // In a modal dialog, it's the dialog's. :modal, as a dialog opened with
+    // show() has [open] too and leaves the page usable.
+    const modal = pool.filter((el) => { for (let a = el; a; a = up(a)) if (a.nodeType === 1 && a.matches(':modal, [aria-modal=true]')) return true; return false; });
+    if (modal.length && modal.length < pool.length) pool = modal;
+  }
+  // hidden on these too, so resolveTarget can tell several drawn matches (an
+  // answer in itself) from several hidden ones (worth looking in iframes).
+  if (nth > pool.length) return [null, null, JSON.stringify({ error: what + ' matches ' + pool.length + ', so there is no number ' + nth, hidden })];
+  if (pool.length > 1 && !nth) {
+    const list = pool.slice(0, 8).map((el, i) => '  ' + (i + 1) + '. ' + describe(el)).join('\\n');
+    return [null, null, JSON.stringify({ error: what + ' matches ' + pool.length + (hidden ? ' hidden elements' : '') + '. Say which with --nth <n>, or narrow it:\\n' + list + (pool.length > 8 ? '\\n  ...' : ''), hidden })];
+  }
+  const el = pool[(nth || 1) - 1];
+  let revealer = null;
+  if (hidden) for (let a = up(el); a && !revealer; a = up(a)) if (a.nodeType === 1 && drawn(a)) revealer = a;
+  return [el, revealer, JSON.stringify({ desc: describe(el), revealer: revealer && describe(revealer), hidden })];
+}`;
+
+const isRef = (target) => /^e\d+$/.test(target);
+
+// The node a click or hover means: a ref from a snapshot, or one found by
+// --css or --text, which then gets a ref of its own for next time. A hidden
+// match (a button that only shows while its card is hovered) is revealed by
+// hovering the nearest ancestor that's drawn.
+// peek: only whether a drawn match is there already, with no hovering.
+// script: the click will be a script one, which needs nothing drawn, so a
+// hidden match is clicked where it is rather than hovered into view.
+async function resolveTarget(tabId, { ref, css, text, nth, peek = false, script = false }, sending) {
+  if (css === true || text === true) throw new Error(`--${css === true ? 'css' : 'text'} needs a value`);
+  if (nth !== undefined && !(Number.isInteger(nth) && nth > 0)) throw new Error('--nth takes a number from 1');
+  if (ref && isRef(ref) && !css && !text) return { node: await nodeFor(tabId, ref), ref, note: '' };
+  // A selector where the ref goes, as upload takes one.
+  if (ref && !css && !text) css = ref;
+  if (!css && !text) throw new Error('say what to act on: a ref from browserbear snap (e12), --css <selector> or --text <text>');
+  const expression = `(${FIND})(${JSON.stringify(css || null)}, ${JSON.stringify(text || null)}, ${nth || 0}, ${peek})`;
+  const used = new Set([null]); // the sessions with objects to let go of
+  try {
+    let hit = await findIn(tabId, expression, null);
+    // Not drawn in the page itself: then in its iframes. Google Drive's share
+    // dialog is one (17 Nov), and --text "Restricted" said nothing matched.
+    // Several matches in the page is its error, as is a bad selector: those
+    // stand, rather than a lone match in some frame being taken instead.
+    const lookFurther = hit.info.none || (peek ? !hit.info.shown : hit.info.hidden === true);
+    let frames = [];
+    if (lookFurther) {
+      const inFrames = await findInFrames(tabId, expression, used);
+      frames = inFrames.frames;
+      // Only a drawn match beats one hidden in the page; a hidden one in a
+      // frame is a last resort, after anything in the page itself.
+      // A frame with several drawn matches counts, as its own error: left out,
+      // a lone match in another frame would be clicked instead (Codex's review).
+      const drawnIn = inFrames.hits.filter((h) => (peek ? h.info.shown : h.info.hidden === false));
+      // A peek only asks whether one is showing: hidden ones in several frames
+      // are what --reveal is for, not an error before it opens anything.
+      const pool = drawnIn.length ? drawnIn : hit.info.none && !peek ? inFrames.hits : [];
+      if (pool.length > 1) {
+        throw new Error(`in tab ${tabId}, ${what(css, text)} is in ${pool.length} of the page's iframes (${pool.map((h) => `[frame ${h.host}]`).join(', ')}). Snap it and click by ref instead`);
+      }
+      if (pool.length) hit = pool[0];
+    }
+    const { info, slot, session, host } = hit;
+    if (info.error && !info.none) throw new Error(`in tab ${tabId}, ${host ? `in [frame ${host}], ` : ''}${info.error}`);
+    if (peek) return { shown: !!info.shown };
+    if (info.none) {
+      const also = frames.length ? `, or in any of its ${frames.length} iframe${frames.length > 1 ? 's' : ''} (${frames.slice(0, 6).join(', ')}${frames.length > 6 ? ', …' : ''})` : '';
+      throw new Error(`in tab ${tabId}, ${info.error}${also}`);
+    }
+    const where = host ? ` in [frame ${host}]` : '';
+    const backendOf = async (o) => (o?.objectId ? frameNode(session, (await cdp(tabId, 'DOM.describeNode', { objectId: o.objectId }, undefined, session)).node.backendNodeId) : null);
+    const node = await backendOf(slot('0'));
+    const named = state(tabId).refs.ref(node);
+    if (!info.hidden) return { node, ref: named, note: `(${named} is ${info.desc}${where})` };
+    // eToro's collapsed side menu (19 Nov): hovering didn't show "Withdraw
+    // Funds", but a script click on its link worked. The click goes to what
+    // matched and bubbles up to the link around it, which follows it; clicking
+    // the link itself would change event.target, which delegated handlers
+    // check (Codex's review).
+    if (script) return { node, ref: named, hidden: true, note: `(${named} is ${info.desc}${where}, hidden, so it was clicked by script where it is, without showing it)` };
+    const revealer = await backendOf(slot('1'));
+    if (!revealer) throw new Error(`in tab ${tabId}, ${info.desc}${where} is hidden, and nothing around it is drawn to hover over`);
+    const how = await hoverNode(tabId, revealer, sending);
+    await sleep(HOVER_MS);
+    const { object } = await cdp(tabId, 'DOM.resolveNode', { backendNodeId: node });
+    const { result } = await cdp(tabId, 'Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      functionDeclaration: `function () { const r = this.getBoundingClientRect(); return r.width > 0 && r.height > 0 && this.checkVisibility({ opacityProperty: true, visibilityProperty: true }); }`,
+      returnByValue: true,
+    });
+    if (!result.value) throw new Error(`in tab ${tabId}, ${info.desc}${where} is hidden, and hovering over ${info.revealer} didn't show it${how ? ` ${how}` : ''}. If it opens on a click (a card or menu that shows its options when clicked), add --reveal "<the text of what opens it>" to click that first, or click it yourself and then this again. Or add --script to click it by script where it is, hidden (as a collapsed side menu's links need)`);
+    return { node, ref: named, note: `(${named} is ${info.desc}${where}; it showed once the pointer was over ${info.revealer})` };
+  } finally {
+    for (const session of used) cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup: FIND_GROUP }, undefined, session).catch(() => {});
+  }
+}
+
+const FIND_GROUP = 'browserbear-find';
+const what = (css, text) => (css ? `the selector "${css}"` : `the text "${text}"`);
+
+// Runs FIND in the page (doc null) or one of documents()'s frames, keeping
+// the elements it found as objects. session is what cdp() is to send their
+// commands to: null for the tab's own process, else the cross-origin frame
+// whose process the document is in.
+async function findIn(tabId, expression, doc, id = null, timeoutMs = CDP_WAIT_MS) {
+  const session = doc ? doc.session : null;
+  let contextId;
+  // One sharing a process with its parent is reached through an isolated
+  // world made in it, as evalIn does; a cross-origin one's own main world is
+  // its session's default.
+  if (doc?.inProcess) contextId = (await cdp(tabId, 'Page.createIsolatedWorld', { frameId: id, worldName: 'browserbear' }, timeoutMs, session)).executionContextId;
+  const r = await cdp(tabId, 'Runtime.evaluate', { expression, objectGroup: FIND_GROUP, ...(contextId ? { contextId } : {}) }, timeoutMs, session);
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+  const { result: props } = await cdp(tabId, 'Runtime.getProperties', { objectId: r.result.objectId, ownProperties: true }, timeoutMs, session);
+  const slot = (k) => props.find((p) => p.name === k)?.value;
+  return { info: JSON.parse(slot('2').value), slot, session, host: doc ? hostOf(doc.url) || doc.url : null };
+}
+
+// FIND in every drawn iframe of the tab. hits: the frames with a match (or
+// an error, such as several matches); frames: the hosts of all it looked in,
+// for saying where it looked when nothing matched anywhere. A frame that
+// doesn't answer in time is left out, as snap leaves it out.
+async function findInFrames(tabId, expression, used) {
+  const docs = await documents(tabId);
+  if (!docs.size) return { hits: [], frames: [] };
+  const own = new Map(await Promise.all([...docs].map(async ([id, d]) => [id, await frameShown(tabId, id, d, docs)])));
+  // A frame inside a hidden one is hidden too (as read has it).
+  const shown = (id) => id === null || !docs.has(id) || (own.get(id) && shown(docs.get(id).parent));
+  const looked = [...docs].filter(([id]) => shown(id));
+  for (const [, d] of looked) used.add(d.session);
+  const results = await Promise.all(looked.map(([id, d]) => findIn(tabId, expression, d, id, PROBE_MS).catch(unlessCutOff)));
+  return {
+    hits: results.filter((r) => r && !r.info.none),
+    frames: [...new Set(looked.map(([, d]) => hostOf(d.url) || d.url))],
+  };
+}
+
+// Whether a ref's line in the last snapshot was a plain clickable element,
+// which may want hovering before it takes a click.
+const listedClickable = (tabId, ref) => !!state(tabId).last?.some((l) => l.startsWith(`${ref} clickable`));
 
 // The full pointer sequence, not just click(): menus and comboboxes (Base UI,
 // Radix) open on pointerdown and ignore a bare click event.
@@ -1159,8 +1922,6 @@ const NEAREST_FILE_INPUT = `function () {
   return null;
 }`;
 
-const isRef = (target) => /^e\d+$/.test(target);
-
 // A ref from a snapshot, or a CSS selector (for a page you've read the
 // source of); either way a remote object to work on.
 async function targetObject(tabId, target) {
@@ -1205,7 +1966,25 @@ const KEYS = {
   ArrowRight: { code: 'ArrowRight', keyCode: 39 },
   PageDown: { code: 'PageDown', keyCode: 34 },
   PageUp: { code: 'PageUp', keyCode: 33 },
+  Home: { code: 'Home', keyCode: 36 },
+  End: { code: 'End', keyCode: 35 },
+  Insert: { code: 'Insert', keyCode: 45 },
+  Space: { code: 'Space', keyCode: 32, text: ' ' },
+  CapsLock: { code: 'CapsLock', keyCode: 20 },
+  NumLock: { code: 'NumLock', keyCode: 144 },
+  ScrollLock: { code: 'ScrollLock', keyCode: 145 },
+  Pause: { code: 'Pause', keyCode: 19 },
+  PrintScreen: { code: 'PrintScreen', keyCode: 44 },
+  ContextMenu: { code: 'ContextMenu', keyCode: 93 },
+  // A modifier pressed on its own, as some apps want (a double Shift, say).
+  Shift: { code: 'ShiftLeft', keyCode: 16 },
+  Control: { code: 'ControlLeft', keyCode: 17 },
+  Alt: { code: 'AltLeft', keyCode: 18 },
+  Meta: { code: 'MetaLeft', keyCode: 91 },
+  ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, { code: `F${i + 1}`, keyCode: 112 + i }])),
 };
+// Names people write for the keys above, so "Esc" doesn't type "Esc".
+const KEY_ALIASES = { Esc: 'Escape', Return: 'Enter', Del: 'Delete', Up: 'ArrowUp', Down: 'ArrowDown', Left: 'ArrowLeft', Right: 'ArrowRight', Cmd: 'Meta', Command: 'Meta', Ctrl: 'Control', Option: 'Alt', Opt: 'Alt' };
 const MODS = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
 // On macOS, Cmd+A and friends sent over CDP don't reach the editor as
 // shortcuts (tested on X's composer, 29 Oct); Chrome wants the editing
@@ -1215,7 +1994,11 @@ const MAC_COMMANDS = { 'Meta+a': 'selectAll', 'Meta+c': 'copy', 'Meta+x': 'cut',
 // Punctuation's char codes are other keys' key codes: 46, a full stop, is Delete,
 // which a page handling its own keydowns takes at its word.
 const PUNCTUATION = { '.': ['Period', 190], ',': ['Comma', 188], '-': ['Minus', 189], '=': ['Equal', 187], '/': ['Slash', 191], ';': ['Semicolon', 186], "'": ['Quote', 222], '[': ['BracketLeft', 219], ']': ['BracketRight', 221], '\\': ['Backslash', 220], '`': ['Backquote', 192], ' ': ['Space', 32] };
+// The shifted ones, on the key a US keyboard has them on: "+" is Shift and Equal,
+// which a shortcut for Control++ checks for.
+const SHIFTED = { '!': '1', '@': '2', '#': '3', $: '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0', _: '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': "'", '<': ',', '>': '.', '?': '/', '~': '`' };
 function charKey(key) {
+  if (SHIFTED[key]) return { ...charKey(SHIFTED[key]), text: key };
   if (PUNCTUATION[key]) return { code: PUNCTUATION[key][0], keyCode: PUNCTUATION[key][1], text: key };
   if (/^[0-9]$/.test(key)) return { code: `Digit${key}`, keyCode: key.charCodeAt(0), text: key };
   return { code: `Key${key.toUpperCase()}`, keyCode: key.toUpperCase().charCodeAt(0), text: key };
@@ -1224,17 +2007,25 @@ function charKey(key) {
 // "Enter", "Meta+a", "Shift+Tab"
 async function pressKey(tabId, combo) {
   await cdp(tabId, 'Page.enable');
-  const parts = combo.split('+');
-  const key = parts.pop();
-  const modifiers = parts.reduce((m, p) => m | (MODS[p] || 0), 0);
+  // "+" on its own, or as the last key ("Shift++"), is the plus key.
+  const parts = combo.endsWith('++') || combo === '+' ? [...combo.slice(0, -2).split('+').filter(Boolean), '+'] : combo.split('+');
+  const named = parts.map((p) => KEY_ALIASES[p] || p);
+  const key = named.pop();
+  const badMod = named.find((p) => !MODS[p]);
+  if (badMod) throw new Error(`key: ${JSON.stringify(badMod)} in ${JSON.stringify(combo)} isn't a modifier; use Alt, Control, Meta or Shift`);
+  // A name that isn't a key, sent as one, would type its own letters into the
+  // field: "End" put "End" into a Google Sheets cell (16 Nov). So only a single
+  // character is taken as typing.
+  if (!KEYS[key] && [...key].length !== 1) throw new Error(`key: ${JSON.stringify(key)} isn't a key BrowserBear knows. Named keys: ${Object.keys(KEYS).join(', ')}; or a single character, like a or Meta+a. Nothing was pressed`);
+  const modifiers = named.reduce((m, p) => m | MODS[p], 0);
   const k = KEYS[key] || charKey(key);
   const ev = { key, code: k.code, windowsVirtualKeyCode: k.keyCode, nativeVirtualKeyCode: k.keyCode, modifiers };
   // Text only goes with an unmodified key, or Cmd+A would type an "a". Shift+Enter
   // is the exception: without its text Chrome sends the keydown alone, with no
   // keypress or beforeinput (insertLineBreak), so Slate editors like Discord's never
   // saw a line break (2 Nov).
-  const text = !modifiers || combo === 'Shift+Enter' ? k.text : undefined;
-  const commands = MAC_COMMANDS[combo] ? [MAC_COMMANDS[combo]] : undefined;
+  const text = !modifiers || (modifiers === MODS.Shift && key === 'Enter') ? k.text : undefined;
+  const commands = MAC_COMMANDS[[...named, key].join('+')] ? [MAC_COMMANDS[[...named, key].join('+')]] : undefined;
   // The editing command and the text only work on a full keyDown; rawKeyDown ignores them.
   const type = modifiers && !commands && !text ? 'rawKeyDown' : 'keyDown';
   await cdp(tabId, 'Input.dispatchKeyEvent', { ...ev, type, text, commands });
@@ -1244,11 +2035,13 @@ async function pressKey(tabId, combo) {
 // Text as real key presses, one character at a time. Not through pressKey, which
 // would take a "+" for a combination. Real input is held back on a tab you can't
 // see, so an agent's tab comes forward first; your own tabs aren't pulled forward.
-async function typeKeys(tabId, text) {
+// stay: called before each key, to stop once focus leaves the field.
+async function typeKeys(tabId, text, stay = null) {
   const p = await ownerOf(tabId);
   const tab = (await call(p, 'tabs')).find((t) => t.tabId === tabId);
   if (!tab?.active && bearTabs.has(tabId)) await call(p, 'show', { tabId });
   for (const key of text) {
+    if (stay) await stay();
     const k = charKey(key);
     const ev = { key, code: k.code, windowsVirtualKeyCode: k.keyCode, nativeVirtualKeyCode: k.keyCode };
     await cdp(tabId, 'Input.dispatchKeyEvent', { ...ev, type: 'keyDown', text: key });
@@ -1338,7 +2131,9 @@ const SPLIT_ROW = `function () {
 
 // The boxes from this field on, or null if it isn't one of a row.
 async function splitRow(tabId, node) {
-  const field = await pinField(tabId, node).catch(() => null);
+  // Cut off: no answer isn't "not a row", or a whole code would go into its
+  // first box once the debugger got back in (Codex's review, 17 Nov 2026).
+  const field = await pinField(tabId, node).catch(unlessCutOff);
   if (!field) return null;
   const { result } = await cdp(tabId, 'Runtime.callFunctionOn', { objectId: field, functionDeclaration: SPLIT_ROW });
   if (!result?.objectId) return null;
@@ -1392,6 +2187,26 @@ async function typeSplit(tabId, boxes, chars) {
 const bare = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 const shown = (read) => (read.secret ? "something else (a password field, so it isn't shown)" : JSON.stringify(read.value));
 
+// A field with no size is a canvas app's stand-in for the keyboard: Google Sheets
+// keeps its cell editor at top -10000px, 0 wide, until a key press opens the cell.
+// Size, not position: a real field scrolled up out of a box has a rect above the
+// page too, and must keep type's checks. Such
+// an app reads keydowns, and inserted text (which has none) sat in that editor
+// unseen while type said it was in, so Enter left the cell empty (16 Nov).
+const STAND_IN = `function () {
+  const r = this.getBoundingClientRect();
+  return r.width < 1 || r.height < 1;
+}`;
+
+// Real keys, with line breaks inserted, since a key Enter would commit or send.
+async function typeAsKeys(tabId, text) {
+  const lines = text.split('\n');
+  for (const [i, part] of lines.entries()) {
+    if (i) await cdp(tabId, 'Input.insertText', { text: '\n' });
+    if (part) await typeKeys(tabId, part);
+  }
+}
+
 // Plain type's check on what happened. insertText fires the events real typing
 // does, which rich editors listen for and setting .value doesn't fire, but a masked
 // field can do its own typing from keydown and ignore it (the amount on eToro's
@@ -1411,8 +2226,18 @@ const shown = (read) => (read.secret ? "something else (a password field, so it 
 // same as one that ignored it, so its text gets typed twice; the note says so.
 // Multi-line text is left alone: a composer can send on a line break and empty.
 async function typeChecked(tabId, node, text) {
-  const field = text && !text.includes('\n') ? await pinField(tabId, node).catch(() => null) : null;
-  const before = field && (await watchField(tabId, field, text).catch(() => null));
+  // Cut off stops the typing rather than leave it unchecked (see splitRow).
+  const field = text && !text.includes('\n') ? await pinField(tabId, node).catch(unlessCutOff) : null;
+  const standIn = await pinField(tabId, node)
+    .then((f) => f && cdp(tabId, 'Runtime.callFunctionOn', { objectId: f, functionDeclaration: STAND_IN, returnByValue: true }))
+    .then((r) => r?.result?.value === true, (e) => (unlessCutOff(e), false));
+  if (standIn) {
+    await typeAsKeys(tabId, text);
+    await settle();
+    // Nothing to check it against: the app moves its editor, or empties it as it reads.
+    return "(the field is hidden, a canvas app's stand-in for the keyboard as in Google Sheets, so that was real key presses; snap or shot to see it landed)";
+  }
+  const before = field && (await watchField(tabId, field, text).catch(unlessCutOff));
   await cdp(tabId, 'Input.insertText', { text });
   await settle();
   if (!before) return ''; // a canvas editor, say: nothing to read back
@@ -1434,7 +2259,10 @@ async function typeChecked(tabId, node, text) {
   };
   await late();
   let note = '';
-  if (await unchanged()) {
+  // A number or email field can't say what was selected: one that holds just
+  // the text now was likely all selected and typed over with the same, and
+  // keys would put it in twice (Codex's review).
+  if (await unchanged() && !(before.unsure && after.value === text)) {
     // With no ref, the field is whatever had focus. If focus has gone somewhere
     // else, the text likely went there, and keys would put it in a second place.
     if (!node && !(await hasFocus(tabId, field))) throw new Error(`type didn't work on tab ${tabId}: the focused field still holds ${shown(before)}, and focus had moved off it, so ${JSON.stringify(text)} may have gone into another field. Nothing else was typed or submitted; snap to see, and type into the field by its ref`);
@@ -1449,11 +2277,43 @@ async function typeChecked(tabId, node, text) {
     after = (await read()) || after;
     note = '(the page ignored inserted text, so that was real key presses)';
   }
+  // In, but changed into something else: eToro's SWIFT box (19 Nov), masked as
+  // "XXXX AU XXXXX", put its own "AU" in front of inserted "NATAAU3303M" and
+  // held "AUNATAAU3303M", which has the text in it, so type said it worked.
+  // Keys one at a time went in right, so an empty field is cleared and gets
+  // them; one that held something isn't, as clearing it would lose that.
+  // Typed over a selection of the same text still has to come out as that text.
+  const right = (r) => fits(r.value, before.base, text, r.secret) || (before.unsure && (fits(r.value, '', text, r.secret) || typedOver(r.value, before.base, text)));
+  if (!note && !after.rich && !before.base && !right(after) && !doubled(before.base, after.value, text) && (node || (await hasFocus(tabId, field)))) {
+    const mangled = after.value;
+    if (node) await clickNode(tabId, node);
+    const gone = () => new Error(`type went wrong on tab ${tabId}: the page changed ${JSON.stringify(text)} into ${before.secret ? 'something else' : JSON.stringify(mangled)}, and focus left the field while it was being cleared or typed again as keys, so nothing more was typed or submitted. snap to see what it holds, and try browserbear key one character at a time`);
+    if (!(await hasFocus(tabId, field))) throw gone();
+    await pressKey(tabId, 'Meta+a');
+    if (!(await hasFocus(tabId, field))) throw gone();
+    await pressKey(tabId, 'Backspace');
+    await settle();
+    after = (await read()) || after;
+    if (after.value) throw new Error(`type went wrong on tab ${tabId}: the page changed ${JSON.stringify(text)} into ${shown({ ...after, value: mangled })}, and clearing it to type it again as keys left ${shown(after)}. Nothing was submitted; snap to see`);
+    // Clearing it, or a key (a full field moving on), can send focus to another
+    // field, which the rest of the keys would land in.
+    await typeKeys(tabId, text, async () => {
+      if (!(await hasFocus(tabId, field))) throw gone();
+    });
+    await settle();
+    await sleep(LATE_INPUT_MS);
+    after = (await read()) || after;
+    note = `(the page changed the inserted text into ${before.secret ? 'something else' : JSON.stringify(mangled)}, so it was cleared and typed again as real key presses)`;
+  }
   // One character kept out of several is what a code box does when typeSplit can't
   // see its neighbours (each in a shadow root of its own, say).
   const oneBox = [...after.value].length === 1 && bare(text).length > 1 ? ". If this is a row of one-character boxes, type each character into its own box by its ref" : '';
   if (!norm(text)(after.value).includes(norm(text)(text))) throw new Error(`type didn't work on tab ${tabId}: the field holds ${shown(after)}, which doesn't have ${JSON.stringify(text)} in it. Nothing was submitted. The page may have cut it short or changed it; snap to see${oneBox}`);
   if (doubled(before.base, after.value, text)) throw new Error(`type went wrong on tab ${tabId}: ${JSON.stringify(text)} went in more than once, and the field now holds ${shown(after)}. Nothing was submitted. If the field should hold just that text, browserbear type ${tabId} ${node ? '<ref>' : '-'} ${JSON.stringify(text)} --replace puts it in over what's there`);
+  // Only formatting may be added around the text (spaces, commas), not letters
+  // or digits of the page's own. A rich editor is left out: its base can't be
+  // read as exactly.
+  if (!after.rich && !right(after)) throw new Error(`type went wrong on tab ${tabId}: the field holds ${shown(after)}, which isn't ${before.base ? `what it held plus ` : ''}${JSON.stringify(text)}: the page added to it or changed it (a mask's fixed letters, say, an autocomplete, or a sign or separator dropped). Nothing was submitted. snap to see; if it should hold just that text, browserbear type ${tabId} ${node ? '<ref>' : '-'} ${JSON.stringify(text)} --replace puts it in over what's there, and browserbear key types one key at a time`);
   // A rich editor's text isn't in the snapshot, so say what it holds now.
   if (after.rich) note = [note, `(the field now holds ${JSON.stringify(clip(flatten(after.value)))})`].filter(Boolean).join('\n');
   return note;
@@ -1484,19 +2344,22 @@ const watchField = (tabId, field, text) =>
         setTimeout(() => seen.disconnect(), 30000);
       }
       // base: what's left once the selection goes, which is what one copy goes into.
-      let noOp = false, base = field.value ?? field.innerText;
+      // unsure: an input with no selection to read (number, email), so whatever
+      // it held may have been selected and typed over.
+      let noOp = false, unsure = false, base = field.value ?? field.innerText;
       try {
+        unsure = field.value !== undefined && field.selectionStart === null;
         if (field.value !== undefined && field.selectionStart !== field.selectionEnd) {
           noOp = field.value.slice(field.selectionStart, field.selectionEnd) === text;
           base = field.value.slice(0, field.selectionStart) + field.value.slice(field.selectionEnd);
         }
-      } catch {}
+      } catch { unsure = field.value !== undefined; }
       if (field.value === undefined) {
         const picked = field.ownerDocument.getSelection().toString();
         if (picked.trim() && picked.replace(/\\s+/g, '') === field.innerText.replace(/\\s+/g, '')) base = '';
         else if (picked.trim() && field.contains(field.ownerDocument.getSelection().anchorNode)) base = field.innerText.replace(picked, '');
       }
-      ${READ_FIELD.replace('return {', 'return { noOp, base,')}
+      ${READ_FIELD.replace('return {', 'return { noOp, unsure, base,')}
     }`,
     arguments: [{ value: text }],
     returnByValue: true,
@@ -1523,6 +2386,54 @@ const doubled = (before, after, text) => {
   const count = (s) => [...s].reduce((m, c) => m.set(c, (m.get(c) || 0) + 1), new Map());
   const [cb, ca, ct] = [count(b), count(a), count(t)];
   return t.length > 0 && a.length - b.length === 2 * t.length && [...ct].every(([c, k]) => (ca.get(c) || 0) - (cb.get(c) || 0) >= 2 * k);
+};
+// Whether value is base with the text put in somewhere, and nothing else
+// besides formatting the page added: spaces, commas, dashes, slashes, brackets,
+// letter case. Every character typed stays, in its place, so "-100" coming out
+// as "100", "1,23" as "123" or "12,3", or "10.00" as "1000", is a different
+// amount; and a sign at either end must be the one typed, not one the page
+// added (Codex's reviews). A password is compared exactly: its punctuation and
+// case are the password.
+// A dash the page adds only counts as formatting between two digits or two
+// letters ("0412-345"), not as a sign: "$100" coming out as "$-100", or "1e3"
+// as "1e-3", is another number (Codex's review).
+const FORMATTING = /[\s,\-_/()'’]/;
+const formattedFrom = (value, want) => {
+  const w = [...want.toLowerCase().replace(/\s+/g, '')];
+  const v = [...value.toLowerCase().replace(/\s+/g, '')];
+  const kind = (c) => (/\p{N}/u.test(c ?? '') ? 'n' : /\p{L}/u.test(c ?? '') ? 'l' : '');
+  let j = 0;
+  for (const [i, c] of v.entries()) {
+    if (j < w.length && c === w[j]) j++;
+    else if (!FORMATTING.test(c)) return false;
+    else if (c === '-' && !(kind(v[i - 1]) && kind(v[i - 1]) === kind(v[i + 1]))) return false;
+    // A comma or apostrophe the page adds next to a digit groups thousands, so
+    // exactly three digits follow: "123" coming out as "1,23" is 1.23 on a page
+    // with decimal commas (Codex's review).
+    else if (/[,'’]/.test(c) && (kind(v[i - 1]) === 'n' || kind(v[i + 1]) === 'n') && !(kind(v[i - 1]) === 'n' && /^\p{N}{3}(?!\p{N})/u.test(v.slice(i + 1).join('')))) return false;
+  }
+  return j === w.length;
+};
+// What a field held is the page's to regroup: "1,234" with 5 typed after it is "12,345".
+const ungroup = (s) => s.replace(/[\s,'’_]/g, '');
+const sign = (s) => `${/^\s*[-−(+]/.test(s) ? s.trim()[0] : ''}|${/[-−)]\s*$/.test(s) ? s.trim().slice(-1) : ''}`;
+const fits = (value, base, text, secret = false) => {
+  // Long text: where it went is found from the letters and digits alone.
+  if (base.length > 2000) {
+    const [a, b, t] = [bare(value), bare(base), bare(text)];
+    return a.length === b.length + t.length && [...Array(b.length + 1).keys()].some((i) => a.startsWith(t, i) && a.slice(0, i) + a.slice(i + t.length) === b);
+  }
+  return Array.from({ length: base.length + 1 }, (_, i) => i).some((i) => {
+    const want = base.slice(0, i) + text + base.slice(i);
+    return secret ? value === want : sign(value) === sign(want) && formattedFrom(value, ungroup(base.slice(0, i)) + text + ungroup(base.slice(i)));
+  });
+};
+// For a field that can't say what was selected (number, email): value is base
+// with some stretch of it, perhaps all, typed over with the text, exactly.
+const typedOver = (value, base, text) => {
+  if (base.length > 300) return false;
+  for (let i = 0; i <= base.length; i++) for (let k = i; k <= base.length; k++) if (value === base.slice(0, i) + text + base.slice(k)) return true;
+  return false;
 };
 const clip = (s) => (s.length > 300 ? `${s.slice(0, 300)}…` : s);
 
@@ -1553,17 +2464,22 @@ const holds = (read, text) => (read.rich ? flatten(read.value) === flatten(text)
 // --submit, so a wrong value doesn't get sent.
 async function replaceText(tabId, node, text) {
   const insert = () => (text ? cdp(tabId, 'Input.insertText', { text }) : pressKey(tabId, 'Backspace'));
+  // Formatting the page adds (eToro's SWIFT box grouping it, "ANZB AU 3M") is fine.
+  const took = (r) => holds(r, text) || (!r.rich && fits(r.value, '', text, r.secret));
+  // The field it starts in, held on to: with -, a read follows focus, which a
+  // page can move on (Codex's review).
+  const field = text ? await pinField(tabId, node).catch(unlessCutOff) : null;
   if (await onField(tabId, node, SELECT_FIELD).catch(() => null)) {
     await insert();
     await settle();
     // Given a moment, as in typeChecked: an editor that shows it late would
     // otherwise get it again below, and end up with it twice.
     let read = await onField(tabId, node, READ_FIELD);
-    for (let waited = 0; read && !holds(read, text) && waited < LATE_INPUT_MS; waited += 150) {
+    for (let waited = 0; read && !took(read) && waited < LATE_INPUT_MS; waited += 150) {
       await sleep(150);
       read = await onField(tabId, node, READ_FIELD);
     }
-    if (read && holds(read, text)) return '';
+    if (read && took(read)) return '';
   }
   if (node) await clickNode(tabId, node);
   await pressKey(tabId, 'Meta+a');
@@ -1573,9 +2489,26 @@ async function replaceText(tabId, node, text) {
   if (text) await cdp(tabId, 'Input.insertText', { text });
   await settle();
   let read = await onField(tabId, node, READ_FIELD);
-  // Ignored the inserted text, as a masked field does (see typeChecked).
-  if (text && read && read.value === cleared?.value) {
-    await typeKeys(tabId, text);
+  // Ignored the inserted text, as a masked field does, or changed it, as
+  // eToro's SWIFT box did (see typeChecked): then real keys.
+  if (text && read && (read.value === cleared?.value || (!read.rich && !fits(read.value, '', text, read.secret)))) {
+    // Held on to, and checked for focus around the clearing: a page that moves
+    // focus on would get the keys in another field, and -'s read would follow it
+    // there and call it done (Codex's review).
+    const astray = () => new Error(`--replace went wrong on tab ${tabId}: the page changed the inserted text into ${shown(read)}, and focus left the field while it was being cleared or typed again as keys, so nothing more was typed or submitted. snap to see what it holds, and try browserbear key one character at a time`);
+    if (field && !(await hasFocus(tabId, field))) throw astray();
+    if (read.value !== cleared?.value) {
+      await pressKey(tabId, 'Meta+a');
+      if (field && !(await hasFocus(tabId, field))) throw astray();
+      await pressKey(tabId, 'Backspace');
+      await settle();
+      const now = field ? await readPinned(tabId, field).catch(unlessStuck) : null;
+      if (field && !(await hasFocus(tabId, field))) throw astray();
+      if (now?.value) throw new Error(`--replace went wrong on tab ${tabId}: the page changed the inserted text into ${shown(read)}, and clearing it to type again as keys left ${shown(now)}. Nothing was submitted; snap to see`);
+    }
+    await typeKeys(tabId, text, async () => {
+      if (field && !(await hasFocus(tabId, field))) throw astray();
+    });
     await settle();
     read = await onField(tabId, node, READ_FIELD);
   }
@@ -1583,12 +2516,141 @@ async function replaceText(tabId, node, text) {
   if (!read) return "(this editor can't be read back, so check below that the text was replaced)";
   // Still holding it a moment later: the first attempt's text turning up late
   // would land on top of this one.
-  if (holds(read, text)) {
+  if (took(read)) {
     await sleep(LATE_INPUT_MS);
     read = (await onField(tabId, node, READ_FIELD)) || read;
   }
-  if (holds(read, text)) return '';
+  if (took(read)) return '';
   throw new Error(`--replace didn't work on tab ${tabId}: the field holds ${shown(read)}, not ${JSON.stringify(text)}. Nothing was submitted. The page may have changed or reformatted it; snap to see`);
+}
+
+// download's chunks: well under Chrome's 64 MB limit on a message to the host
+// once they're base64.
+const DOWNLOAD_CHUNK = 4 * 1024 * 1024;
+
+// Runs in an isolated world in the tab's top frame: the page's origin and
+// cookies, but the browser's own fetch and URL, and globals the page can't
+// see. In the page's own world a site could swap fetch out and hand over
+// bytes of its choosing for another site's URL (Codex review, 16 Nov).
+async function isolatedIn(tab) {
+  const { frameTree } = await cdp(tab, 'Page.getFrameTree');
+  const { executionContextId } = await cdp(tab, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'browserbear-download' });
+  return async (expression, timeoutMs) => {
+    const r = await cdp(tab, 'Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, contextId: executionContextId }, timeoutMs);
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+    return r.result.value;
+  };
+}
+
+// The isolated world keeps the bytes until they've all been read. The fetch
+// gets as long as the extension's would.
+async function fetchInPage(run, url) {
+  // Chrome hands back the same isolated world for the same name, so each
+  // download keeps its bytes under a name of its own.
+  const k = JSON.stringify(`download-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const f = await run(`(async () => {
+    const r = await fetch(${JSON.stringify(url)}, { credentials: 'include' });
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + r.statusText + ' from ' + (r.url || ${JSON.stringify(url)}));
+    const bytes = (globalThis[${k}] = new Uint8Array(await r.arrayBuffer()));
+    return { size: bytes.length, type: r.headers.get('content-type'), disposition: r.headers.get('content-disposition'), url: r.url };
+  })()`, 130_000);
+  const chunk = (offset, length) =>
+    run(`(() => {
+      const all = globalThis[${k}];
+      if (!all) throw new Error('the page lost the download (did it navigate?)');
+      const bytes = all.subarray(${offset}, ${offset} + ${length});
+      if (${offset} + ${length} >= all.length) delete globalThis[${k}];
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return btoa(bin);
+    })()`);
+  return { ...f, chunk };
+}
+
+const DRIVE_HOSTS = new Set(['drive.usercontent.google.com', 'drive.google.com']);
+const isDrive = (u) => {
+  try {
+    const x = new URL(u);
+    return x.protocol === 'https:' && DRIVE_HOSTS.has(x.hostname);
+  } catch {
+    return false;
+  }
+};
+
+// A small HTML answer from Drive: read in, so its form can be looked at. The
+// bytes are kept, as the fetch's own are gone once read.
+async function driveScanPage(got, url) {
+  if (!/^text\/html/i.test(got.type || '') || got.size > 512 * 1024 || !isDrive(got.url || url)) return null;
+  const parts = [];
+  for (let offset = 0; offset < got.size; offset += DOWNLOAD_CHUNK) parts.push(Buffer.from(await got.chunk(offset, DOWNLOAD_CHUNK), 'base64'));
+  const bytes = Buffer.concat(parts);
+  return { bytes, html: bytes.toString('utf8') };
+}
+
+// Drive's "can't scan this file for viruses" page: <form id="download-form"
+// action=... method="get"> with hidden inputs (id, export, confirm, uuid, at).
+// Returns the URL its Download anyway button would GET, only ever on Drive.
+function driveScanForm(html, base) {
+  const form = html.match(/<form\b[^>]*\bid=["']download-form["'][^>]*>([\s\S]*?)<\/form>/i);
+  if (!form) return null;
+  const attr = (tag, name) => {
+    const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i'));
+    return m ? decodeEntities(m[1] ?? m[2]) : null;
+  };
+  const open = form[0].slice(0, form[0].indexOf('>') + 1);
+  let target;
+  try {
+    target = new URL(attr(open, 'action') || '', base);
+  } catch {
+    return null;
+  }
+  if (!isDrive(target.href) || (attr(open, 'method') || 'get').toLowerCase() !== 'get') return null;
+  const query = new URLSearchParams();
+  for (const input of form[1].match(/<input\b[^>]*>/gi) || []) {
+    const name = attr(input, 'name');
+    if (name && (attr(input, 'type') || '').toLowerCase() === 'hidden') query.append(name, attr(input, 'value') ?? '');
+  }
+  if (!query.has('confirm')) return null;
+  target.search = query.toString();
+  return target.href;
+}
+
+function decodeEntities(s) {
+  return s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|#39);/gi, (all, e) => {
+    const k = e.toLowerCase();
+    if (k[0] === '#') return String.fromCodePoint(k[1] === 'x' ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10));
+    return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[k] ?? all;
+  });
+}
+
+// The name the agent gave, else the server's (Content-Disposition), else the
+// URL's last part. Only ever a bare name, so it can't climb out of the folder.
+function fileNameFor(given, disposition, url) {
+  let name = given;
+  if (!name && disposition) {
+    const star = disposition.match(/filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i);
+    const plain = disposition.match(/filename\s*=\s*"([^"]*)"|filename\s*=\s*([^;]+)/i);
+    try {
+      name = star ? decodeURIComponent(star[2].trim()) : plain && (plain[1] ?? plain[2].trim());
+    } catch {
+      name = plain && (plain[1] ?? plain[2].trim());
+    }
+  }
+  if (!name) {
+    try {
+      name = decodeURIComponent(new URL(url).pathname.split('/').pop());
+    } catch {}
+  }
+  name = String(name || '').split(/[\\/]/).pop().replace(/[\x00-\x1f:]/g, '_').trim();
+  if (!name || name === '.' || name === '..') return 'download';
+  // macOS takes 255 bytes a name; keep the extension when cutting it down.
+  if (Buffer.byteLength(name) > 200) {
+    const ext = path.extname(name).slice(0, 20);
+    let stem = name.slice(0, name.length - ext.length);
+    while (Buffer.byteLength(stem + ext) > 200) stem = [...stem].slice(0, -1).join('');
+    name = stem + ext;
+  }
+  return name;
 }
 
 async function evaluate(tabId, expression) {
@@ -1600,13 +2662,19 @@ async function evaluate(tabId, expression) {
 // For the waits on a page to load: a refusal, a closed tab or a stuck page
 // won't get better by trying again.
 const unlessRefused = (e) => {
-  if (e.refused || e.closed || e.stuck) throw e;
+  if (e.refused || e.closed || e.stuck || e.cutOff) throw e;
+  return null;
+};
+// A frame that can't be looked at is left out, but not one BrowserBear was
+// cut off from: snap and read would quietly come back without it.
+const unlessCutOff = (e) => {
+  if (e.cutOff) throw e;
   return null;
 };
 // For the looks that are only nice to have (is it drawn yet?): anything but a
 // stuck page is shrugged off.
 const unlessStuck = (e) => {
-  if (e.stuck) throw e;
+  if (e.stuck || e.cutOff) throw e;
   return null;
 };
 
@@ -1672,8 +2740,88 @@ const remember = (instance, tab) => {
   // Agent-only: one of Mike's tabs with the same id mustn't take it over.
   if (agentOnlyOn() && instance !== AGENT_INSTANCE && tabOwner.get(tab.tabId) === AGENT_INSTANCE) return tab;
   tabOwner.set(tab.tabId, instance);
+  if (agentsTab(tab)) sawTab(instance, tab);
   return tab;
 };
+
+// Sign in from 1Password (onepassword.mjs): whatever of username, password
+// and one-time code the page is asking for now, so a two-step sign-in
+// (Google's email page, then its password page) takes a fill on each. The
+// values go from 1Password into the page and nowhere else: what comes back
+// is which login and which fields, nothing the page wrote. Until the tab
+// loads another page, eval, cdp and secret are refused there and snapshots hide the
+// filled fields, so the values can't be read back either.
+async function fillIn({ tab, item, submit }) {
+  if ((await ownerOf(tab)).instance !== AGENT_INSTANCE) throw new Error(`fill only signs in in the agent's own Chrome (--profile agent), not tab ${tab}`);
+  await cdp(tab, 'Page.enable');
+  const { frameTree } = await cdp(tab, 'Page.getFrameTree');
+  const startUrl = frameTree.frame.url;
+  const { executionContextId } = await cdp(tab, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'browserbear-fill' });
+  const { result: doc } = await cdp(tab, 'Runtime.evaluate', { expression: 'document', contextId: executionContextId });
+  const { result: found } = await cdp(tab, 'Runtime.callFunctionOn', { objectId: doc.objectId, functionDeclaration: FIND_LOGIN_FIELDS, returnByValue: false });
+  const props = Object.fromEntries((await cdp(tab, 'Runtime.getProperties', { objectId: found.objectId, ownProperties: true })).result.map((x) => [x.name, x.value]));
+  const field = (name) => (props[name]?.subtype === 'node' ? props[name].objectId : null);
+  const fields = { user: field('user'), password: field('password'), otp: field('otp') };
+  if (!fields.user && !fields.password && !fields.otp) {
+    throw new Error(`tab ${tab} has no sign-in field fill can see (it doesn't reach into frames). Snap it, or hand it to the user: browserbear handoff ${tab} --wait`);
+  }
+  if (fields.otp && props.splitCode?.value) {
+    throw new Error(`tab ${tab} wants a one-time code split across several boxes, which fill doesn't type. Hand it to the user: browserbear handoff ${tab} --wait`);
+  }
+  const logins = await loginsFor(startUrl);
+  const login = pickLogin(logins, item, startUrl);
+  const secret = await secretsFor(login.id, { otp: Boolean(fields.otp) });
+  if (fields.otp && !secret.hasOtp) {
+    throw new Error(`the page wants a one-time code, but "${login.title}" in 1Password has none. Hand it to the user: browserbear handoff ${tab} --wait`);
+  }
+  const filled = [];
+  const backendIds = [];
+  // On disk before anything's typed: a service restarted after typing, with
+  // nothing saved, would let eval or secret read it back (Codex's review).
+  const hadRecord = filledTabs.has(tab);
+  if (!protectFilled(tab, frameTree.frame.loaderId, [])) {
+    throw new Error(`fill can't keep track of what it types (${FILLED} couldn't be saved), so it didn't type anything. Hand the sign-in to the user: browserbear handoff ${tab} --wait`);
+  }
+  try {
+    for (const [which, value, label] of [['user', secret.username, 'username'], ['password', secret.password, 'password'], ['otp', secret.otp, 'one-time code']]) {
+      if (!fields[which] || !value) continue;
+      // Approving in 1Password takes a while; the tab may have gone
+      // somewhere else meanwhile, and a login only goes to its own site.
+      backendIds.push((await cdp(tab, 'DOM.describeNode', { objectId: fields[which] })).node.backendNodeId);
+      // Saved before it's typed, so snap masks it even in a service restarted mid-fill.
+      if (!protectFilled(tab, frameTree.frame.loaderId, backendIds)) throw new FillStopped(`${FILLED} couldn't be saved, so it stopped before typing the ${label}`);
+      const put = (await cdp(tab, 'Runtime.callFunctionOn', { objectId: fields[which], functionDeclaration: PUT_FIELD, arguments: [{ value }, { value: allowedFor(login) }], returnByValue: true })).result?.value;
+      if (put === 'site') throw new FillStopped(`the tab is no longer on a site "${login.title}" is saved for`);
+      // X keeps a hidden password box on its username step that goes once
+      // the username's in: what's typed so far is the step, not a failure.
+      if (put !== 'ok' && filled.length) break;
+      if (put !== 'ok') throw new FillStopped(`the page changed before fill could type the ${label}`);
+      filled.push(label);
+    }
+  } catch (e) {
+    // Whatever the page did meanwhile (a dialog, say) can carry what was
+    // typed, so only fill's own words go back.
+    throw e instanceof FillStopped ? new Error(`fill stopped: ${e.message}${filled.length ? ` (after the ${filled.join(', ')})` : ''}. Snap tab ${tab} to see where it is`) : new Error(`fill stopped in tab ${tab}${filled.length ? ` after the ${filled.join(', ')}` : ''}: the page changed or showed a dialog. Snap it to see where it is`);
+  } finally {
+    // The page as it is after typing: one that loaded in the meantime is
+    // the one holding the values.
+    if (backendIds.length) {
+      const loaderId = await cdp(tab, 'Page.getFrameTree').then((r) => r.frameTree.frame.loaderId, () => frameTree.frame.loaderId);
+      protectFilled(tab, loaderId, backendIds);
+    } else if (!hadRecord) {
+      // Nothing typed: the page needn't stay locked.
+      filledTabs.delete(tab);
+      saveFilled();
+    }
+  }
+  if (!filled.length) throw new Error(`"${login.title}" in 1Password has nothing for the fields on this page`);
+  if (submit) {
+    await markPage(tab);
+    await pressKey(tab, 'Enter').catch(() => {});
+    await settleAfterAction(tab).catch(() => {});
+  }
+  return `filled the ${filled.join(', ')} from 1Password ("${login.title}") in tab ${tab}${submit ? ' and pressed Enter' : "; press the page's sign-in button (or run fill again with --submit)"}. Snap it to see the next step.`;
+}
 
 const commands = {
   async status() {
@@ -1683,6 +2831,9 @@ const commands = {
   panelState: () => panel.state(),
 
   async profiles() {
+    // Two copies of the extension in one profile (see findTwins).
+    const pairs = [...twins].filter(([a, b]) => a < b && profiles.has(a) && profiles.has(b)).map(([a, b]) => [profiles.get(a), profiles.get(b)]);
+    const withTwins = (list) => [list, ...pairs.map(([a, b]) => `(${describe(a)} has two BrowserBear extensions, ${a.version} and ${b.version}, which each keep their own idea of which tabs are agents'. Remove the older one at chrome://extensions in that profile.)`)].join('\n');
     const connected = [...profiles.values()];
     const known = chromeProfiles();
     if (!known) {
@@ -1691,19 +2842,19 @@ const commands = {
       const names = Array.isArray(menu) ? menu : [];
       learnNames(names);
       const unmatched = names.filter((n) => !connected.some((p) => p.menuName === n));
-      return [
+      return withTwins([
         ...connected.map((p) => `● ${describe(p)}`),
         ...unmatched.map((n) => `○ ${n}`),
         unmatched.length
           ? `(○ is in Chrome's Profiles menu but not matched to a connected profile: BrowserBear only learns a connected profile's email, so it may be one of the ● above. \`--profile "<name>"\` opens it.)`
           : Array.isArray(menu) ? null : `(BrowserBear couldn't read Chrome's Profiles menu: ${menu.error}. \`--profile <email>\` still opens a profile that isn't connected.)`,
         `(${NO_NAMES})`,
-      ].filter(Boolean).join('\n');
+      ].filter(Boolean).join('\n'));
     }
-    return known.map((p) => {
+    return withTwins(known.map((p) => {
       const c = connected.find((x) => x.email && x.email === p.email);
       return `${c ? '●' : '○'} ${p.name} (${p.email || 'not signed in'}, ${p.dir})${c ? '' : ': extension not connected'}`;
-    }).join('\n');
+    }).join('\n'));
   },
 
   async tabs({ profile }) {
@@ -1717,7 +2868,7 @@ const commands = {
         remember(p.instance, t);
         // So an agent can tell its own tab from the user's on the same page.
         const user = handed.has(t.tabId) || (t.agent && t.bear === false) ? ' (handed to the user)' : t.agent === false && !claimed.has(t.tabId) ? " (the user's)" : '';
-        out.push(`  ${t.tabId}${t.active ? '*' : ' '} ${t.title.slice(0, 60)} <${t.url.slice(0, 100)}>${user}${marks.label(t.tabId)}`);
+        out.push(`  ${t.tabId}${t.active ? '*' : ' '} ${redact(t.title).slice(0, 60)} <${redact(t.url).slice(0, 100)}>${user}${marks.label(t.tabId)}`);
       }
     }
     // Handoffs of tabs that have since closed, so a later tab given the same id
@@ -1734,6 +2885,7 @@ const commands = {
     panel.remember(tab.tabId, thread, p.instance, true);
     marks.used(tab.tabId, thread, `opening ${hostOf(url)}`);
     bearTabs.add(tab.tabId);
+    sawTab(p.instance, tab);
     sent(tab.tabId, url);
     // The agent still needs the tab's id to get out of a page that failed.
     const failure = loadFailure(tab);
@@ -1765,9 +2917,12 @@ const commands = {
     }
     if (!hits.length) throw new Error(`no open tab matches "${match}"`);
     if (hits.length > 1) {
-      return `several tabs match; pick one by id:\n${hits.map(({ p, t }) => `  ${t.tabId} [${describe(p)}] ${t.title.slice(0, 60)} <${t.url.slice(0, 100)}>`).join('\n')}`;
+      return `several tabs match; pick one by id:\n${hits.map(({ p, t }) => `  ${t.tabId} [${describe(p)}] ${redact(t.title).slice(0, 60)} <${redact(t.url).slice(0, 100)}>`).join('\n')}`;
     }
     claimed.add(hits[0].t.tabId);
+    // Before the snapshot, which stops short at a JS dialog: a tab an agent
+    // woke and the user then dragged out is theirs now (Codex's review).
+    await unlessAgents(hits[0].t.tabId, { who: 'claimed', t: hits[0].t });
     marks.used(hits[0].t.tabId, thread, 'looking at the page');
     panel.remember(hits[0].t.tabId, thread, hits[0].p.instance);
     return snapshot(hits[0].t.tabId);
@@ -1775,13 +2930,43 @@ const commands = {
 
   snap: ({ tab, full }) => snapshot(tab, { full }),
 
-  click: ({ tab, ref, script }) =>
+  click: ({ tab, ref: given, css, text, nth, script, reveal }) =>
     orClosed(tab, async (sending) => {
-      const node = await nodeFor(tab, ref);
       const before = state(tab).last;
       const startUrl = (await tabNow(tab))?.url;
+      // --reveal: click what opens it first, for a menu that shows its options
+      // on a click rather than a hover (Zoho's "Import/Upload HTML" card, whose
+      // "Upload from Computer" sits hidden elsewhere in the page, 17 Nov).
+      // Not when it's showing already: the click could shut it again.
+      let opened = '';
+      if (reveal !== undefined) {
+        if (typeof reveal !== 'string' || !reveal) throw new Error('--reveal needs the text of what opens it');
+        // A ref is something snap saw, so it's showing; and a peek can't tell.
+        if (given && isRef(given) && !css && !text) throw new Error('--reveal goes with --text or --css: a ref is from something snap saw, so it is showing already');
+        // Only when there's no drawn match at all. Two showing, or a bad
+        // selector, is an error before anything's clicked (Codex's review).
+        if (!(await resolveTarget(tab, { ref: given, css, text, nth, peek: true })).shown) {
+          const opener = await resolveTarget(tab, { text: reveal }, sending);
+          const was = (await tabNow(tab))?.url;
+          await markPage(tab);
+          const how = await clickNode(tab, opener.node, { script, hover: true, sending });
+          await settleAfterAction(tab);
+          // Gone to another page: what matches there isn't what was meant.
+          const mark = await evaluate(tab, 'window.__browserbear ?? null').catch(() => null);
+          if (mark !== 'here' || (await tabNow(tab))?.url !== was) {
+            throw new Error(`clicking ${opener.ref} to show it went to another page, so nothing more was clicked. ${opener.note}\n${await snapshot(tab)}`);
+          }
+          opened = [`(clicked ${opener.ref} first to show it: ${opener.note.replace(/^\(\S+ is |\)$/g, '')})`, how].filter(Boolean).join('\n');
+        }
+      }
+      const found = await resolveTarget(tab, { ref: given, css, text, nth, script }, sending);
+      const { node, ref } = found;
+      // Found by --css or --text, or listed as a plain clickable: a <div> may
+      // only take clicks once it's hovered, as the user's mouse would have.
+      // Not a hidden one clicked by script: hovering could make its menu redraw it.
+      const hover = !(script && found.hidden) && (!!(css || text || !isRef(given)) || listedClickable(tab, ref));
       await markPage(tab);
-      const note = await clickNode(tab, node, { script, sending });
+      const note = [opened, found.note, await clickNode(tab, node, { script, hover, sending })].filter(Boolean).join('\n');
       await settleAfterAction(tab);
       let out = await snapshot(tab);
       // A new address counts by itself: history.pushState can leave every control as it was.
@@ -1809,6 +2994,16 @@ const commands = {
       return (note ? note + '\n' : '') + out;
     }),
 
+  hover: ({ tab, ref: given, css, text, nth }) =>
+    orClosed(tab, async (sending) => {
+      const found = await resolveTarget(tab, { ref: given, css, text, nth }, sending);
+      await markPage(tab);
+      const note = [found.note, await hoverNode(tab, found.node, sending)].filter(Boolean).join('\n');
+      await sleep(HOVER_MS);
+      await settleAfterAction(tab);
+      return (note ? note + '\n' : '') + (await snapshot(tab));
+    }),
+
   type: ({ tab, ref, text, submit, replace }) =>
     orClosed(tab, async (sending) => {
       if (ref) {
@@ -1820,7 +3015,7 @@ const commands = {
       // too: its check that the field holds exactly the text can't pass on one box.
       const chars = text.includes('\n') ? [] : [...text.replace(/[\s-]/g, '')];
       // One character too: a full box won't take it any other way.
-      const boxes = chars.length ? await splitRow(tab, node).catch(() => null) : null;
+      const boxes = chars.length ? await splitRow(tab, node).catch(unlessCutOff) : null;
       sending();
       const { note, left } = boxes ? await typeSplit(tab, boxes, chars) : { note: replace ? await replaceText(tab, node, text) : await typeChecked(tab, node, text) };
       if (submit && !left) {
@@ -1830,73 +3025,6 @@ const commands = {
       }
       return (note ? note + '\n' : '') + (await snapshot(tab));
     }),
-
-  // Sign in from 1Password (onepassword.mjs): whatever of username, password
-  // and one-time code the page is asking for now, so a two-step sign-in
-  // (Google's email page, then its password page) takes a fill on each. The
-  // values go from 1Password into the page and nowhere else: what comes back
-  // is which login and which fields, nothing the page wrote. Until the tab
-  // loads another page, eval and cdp are refused there and snapshots hide the
-  // filled fields, so the values can't be read back either.
-  async fill({ tab, item, submit }) {
-    if ((await ownerOf(tab)).instance !== AGENT_INSTANCE) throw new Error(`fill only signs in in the agent's own Chrome (--profile agent), not tab ${tab}`);
-    await cdp(tab, 'Page.enable');
-    const { frameTree } = await cdp(tab, 'Page.getFrameTree');
-    const startUrl = frameTree.frame.url;
-    const { executionContextId } = await cdp(tab, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'browserbear-fill' });
-    const { result: doc } = await cdp(tab, 'Runtime.evaluate', { expression: 'document', contextId: executionContextId });
-    const { result: found } = await cdp(tab, 'Runtime.callFunctionOn', { objectId: doc.objectId, functionDeclaration: FIND_LOGIN_FIELDS, returnByValue: false });
-    const props = Object.fromEntries((await cdp(tab, 'Runtime.getProperties', { objectId: found.objectId, ownProperties: true })).result.map((x) => [x.name, x.value]));
-    const field = (name) => (props[name]?.subtype === 'node' ? props[name].objectId : null);
-    const fields = { user: field('user'), password: field('password'), otp: field('otp') };
-    if (!fields.user && !fields.password && !fields.otp) {
-      throw new Error(`tab ${tab} has no sign-in field fill can see (it doesn't reach into frames). Snap it, or hand it to the user: browserbear handoff ${tab} --wait`);
-    }
-    if (fields.otp && props.splitCode?.value) {
-      throw new Error(`tab ${tab} wants a one-time code split across several boxes, which fill doesn't type. Hand it to the user: browserbear handoff ${tab} --wait`);
-    }
-    const logins = await loginsFor(startUrl);
-    const login = pickLogin(logins, item, startUrl);
-    const secret = await secretsFor(login.id, { otp: Boolean(fields.otp) });
-    if (fields.otp && !secret.hasOtp) {
-      throw new Error(`the page wants a one-time code, but "${login.title}" in 1Password has none. Hand it to the user: browserbear handoff ${tab} --wait`);
-    }
-    const filled = [];
-    const backendIds = [];
-    try {
-      for (const [which, value, label] of [['user', secret.username, 'username'], ['password', secret.password, 'password'], ['otp', secret.otp, 'one-time code']]) {
-        if (!fields[which] || !value) continue;
-        // Approving in 1Password takes a while; the tab may have gone
-        // somewhere else meanwhile, and a login only goes to its own site.
-        backendIds.push((await cdp(tab, 'DOM.describeNode', { objectId: fields[which] })).node.backendNodeId);
-        const put = (await cdp(tab, 'Runtime.callFunctionOn', { objectId: fields[which], functionDeclaration: PUT_FIELD, arguments: [{ value }, { value: allowedFor(login) }], returnByValue: true })).result?.value;
-        if (put === 'site') throw new FillStopped(`the tab is no longer on a site "${login.title}" is saved for`);
-        // X keeps a hidden password box on its username step that goes once
-        // the username's in: what's typed so far is the step, not a failure.
-        if (put !== 'ok' && filled.length) break;
-        if (put !== 'ok') throw new FillStopped(`the page changed before fill could type the ${label}`);
-        filled.push(label);
-      }
-    } catch (e) {
-      // Whatever the page did meanwhile (a dialog, say) can carry what was
-      // typed, so only fill's own words go back.
-      throw e instanceof FillStopped ? new Error(`fill stopped: ${e.message}${filled.length ? ` (after the ${filled.join(', ')})` : ''}. Snap tab ${tab} to see where it is`) : new Error(`fill stopped in tab ${tab}${filled.length ? ` after the ${filled.join(', ')}` : ''}: the page changed or showed a dialog. Snap it to see where it is`);
-    } finally {
-      // The page as it is after typing: one that loaded in the meantime is
-      // the one holding the values.
-      if (backendIds.length) {
-        const loaderId = await cdp(tab, 'Page.getFrameTree').then((r) => r.frameTree.frame.loaderId, () => frameTree.frame.loaderId);
-        protectFilled(tab, loaderId, backendIds);
-      }
-    }
-    if (!filled.length) throw new Error(`"${login.title}" in 1Password has nothing for the fields on this page`);
-    if (submit) {
-      await markPage(tab);
-      await pressKey(tab, 'Enter').catch(() => {});
-      await settleAfterAction(tab).catch(() => {});
-    }
-    return `filled the ${filled.join(', ')} from 1Password ("${login.title}") in tab ${tab}${submit ? ' and pressed Enter' : "; press the page's sign-in button (or run fill again with --submit)"}. Snap it to see the next step.`;
-  },
 
   key: ({ tab, key }) =>
     orClosed(tab, async (sending) => {
@@ -1932,6 +3060,51 @@ const commands = {
   },
 
   // The page's text, for reading rather than acting. Long pages go to a file.
+  // Sign in from 1Password: see fillIn.
+  async fill(args) {
+    fillingTabs.add(args.tab);
+    fillCount.set(args.tab, (fillCount.get(args.tab) || 0) + 1);
+    try {
+      return await fillIn(args);
+    } finally {
+      fillingTabs.delete(args.tab);
+    }
+  },
+
+  // A key or token shown in the page, for the CLI to write to a file (cli.mjs,
+  // writeSecret), so it never goes through the agent's output. Inside frames
+  // too: AI Studio's key is in the Cloud console's, where eval can't see
+  // (19 Nov). The value goes back to the CLI only.
+  async secret({ tab, ref, css, text, nth }) {
+    // script: a hidden match is taken where it is, without hovering. Its
+    // notes and errors quote what the element says, which is the key, so
+    // they're left out or have their quotes emptied.
+    // The arguments are checked here, so that every error from finding it
+    // can be one of these fixed ones: the page can put words in any other
+    // (Codex's review).
+    if (css === true || text === true) throw new Error(`--${css === true ? 'css' : 'text'} needs a value`);
+    if (nth !== undefined && !(Number.isInteger(nth) && nth > 0)) throw new Error('--nth takes a number from 1');
+    if (!ref && !css && !text) throw new Error('say what holds the key: a ref from browserbear snap (e12), --css <selector> or --text <text>');
+    if (ref && isRef(ref) && !css && !text) await nodeFor(tab, ref);
+    const found = await resolveTarget(tab, { ref, css, text, nth, script: true }, () => {}).catch((e) => {
+      const several = /^in tab \d+, .* matches (\d+)/.exec(e.message)?.[1];
+      if (several) throw new Error(`in tab ${tab}, that matches several elements; snap it and give the ref, or add --nth`);
+      throw new Error(`in tab ${tab}, that couldn't be picked out as one element (nothing matched, or the page got in the way); snap it and give the ref`);
+    });
+    // Nor any error from reading it: a page's own (a dialog it opens, a value
+    // getter that throws) can say anything (Codex's review).
+    const result = await (async () => {
+      const { object } = await cdp(tab, 'DOM.resolveNode', { backendNodeId: found.node });
+      return (await cdp(tab, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: READ_SECRET, returnByValue: true })).result;
+    })().catch(() => {
+      throw new Error(`in tab ${tab}, that element couldn't be read (the page may have changed, or opened a dialog); snap it to see`);
+    });
+    const value = typeof result?.value === 'string' ? result.value.trim() : '';
+    if (!value) throw new Error(`${found.ref || 'that'} in tab ${tab} is empty, so nothing was written. A key a page hides until "Show key" is clicked needs that first`);
+    if (/\s/.test(value)) throw new Error(`${found.ref || 'that'} in tab ${tab} holds more than one word, so it isn't just the key and nothing was written. Point at the field or element with the key alone`);
+    return { secret: value };
+  },
+
   async read({ tab, max = 4000 }) {
     // Straight after a click that navigates, there may be no body yet, or no
     // page to evaluate in at all (passport.service.gov.uk, 30 Oct): wait for
@@ -1953,10 +3126,12 @@ const commands = {
     // fine from inside the hidden document (Codex's review, 11 Nov).
     const own = new Map(await Promise.all(frames.map(async ([id, d]) => [id, await frameShown(tab, id, d, docs)])));
     const shown = (id) => id === null || !docs.has(id) || (own.get(id) && shown(docs.get(id).parent));
-    const inner = await Promise.all(frames.map(([id, d]) => (shown(id) ? evalIn(tab, id, d, FRAME_TEXT).then((r) => r.result?.value, () => '') : '')));
+    const inner = await Promise.all(frames.map(([id, d]) => (shown(id) ? evalIn(tab, id, d, FRAME_TEXT).then((r) => r.result?.value, (e) => (unlessCutOff(e), '')) : '')));
     frames.forEach(([, f], i) => {
       if (typeof inner[i] === 'string' && inner[i].trim()) text += `\n\n[frame ${hostOf(f.url) || f.url}]\n${inner[i]}`;
     });
+    // Before it's cut, so a key at the cut isn't left half shown.
+    text = redact(text);
     if (text.length <= max) return text;
     const file = path.join(OUT, `tab-${tab}-${Date.now()}.txt`);
     fs.writeFileSync(file, text, { mode: 0o600 });
@@ -1992,9 +3167,54 @@ const commands = {
     return `${note}\n${await snapshot(tab)}`;
   },
 
+  // Saves the file into BrowserBear's own folder, never ~/Downloads: macOS
+  // keeps agents out of that, so a path there was no use to them.
   async download({ tab, url, filename }) {
+    if (!url) throw new Error('say which URL to download');
     const p = await ownerOf(tab);
-    return call(p, 'download', { url, filename }, 130_000);
+    let run;
+    const isolated = async () => (run ||= await isolatedIn(tab));
+    // A relative link is relative to the page it's on.
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = await (await isolated())(`new URL(${JSON.stringify(url)}, document.baseURI).href`);
+    let inPage = false;
+    const fetchIt = async (u) => {
+      if (!inPage) {
+        try {
+          const f = await call(p, 'fetchFile', { url: u }, 130_000);
+          return { ...f, chunk: (offset, length) => call(p, 'fetchChunk', { id: f.id, offset, length }, 60_000) };
+        } catch (e) {
+          // The agents' browser has no fetchFile, nor has an extension that
+          // hasn't reloaded since it came in: fetch from inside the page instead,
+          // which has the page's cookies but not a way round CORS.
+          if (!/unknown op fetchFile/.test(e.message)) throw e;
+          inPage = true;
+        }
+      }
+      return fetchInPage(await isolated(), u);
+    };
+    let got = await fetchIt(url);
+    // Drive answers a file too big to virus-scan with a page saying so, not
+    // the file; its form's GET (with a confirm token) is what gets the file.
+    const page = await driveScanPage(got, url);
+    if (page) {
+      const next = driveScanForm(page.html, got.url || url);
+      if (next) got = await fetchIt(next);
+      else got = { ...got, chunk: async (offset, length) => page.bytes.subarray(offset, offset + length).toString('base64') };
+    }
+    const name = fileNameFor(filename, got.disposition, got.url || url);
+    // A folder of its own each time, so two downloads of one name can't meet.
+    fs.mkdirSync(path.join(OUT, 'downloads'), { recursive: true, mode: 0o700 });
+    const dir = fs.mkdtempSync(path.join(OUT, 'downloads', `${Date.now()}-${tab}-`));
+    const file = path.join(dir, name);
+    const fd = fs.openSync(file, 'wx', 0o600);
+    try {
+      for (let offset = 0; offset < got.size; offset += DOWNLOAD_CHUNK) {
+        fs.writeSync(fd, Buffer.from(await got.chunk(offset, DOWNLOAD_CHUNK), 'base64'));
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { path: file, bytes: got.size, type: got.type || null };
   },
 
   async dialog({ tab, action, text }) {
@@ -2052,7 +3272,7 @@ const commands = {
     try {
       tabs = await call(await ownerOf(tab), 'tabs');
     } catch (e) {
-      return /^no tab /.test(e.message) ? { gone: true } : { unknown: true };
+      return e.closed || /^no tab /.test(e.message) ? { gone: true } : { unknown: true };
     }
     const t = tabs.find((x) => x.tabId === tab);
     if (!t) {
@@ -2065,6 +3285,15 @@ const commands = {
     if (t.bear) bearTabs.add(tab);
     const seen = await call(await ownerOf(tab), 'probe', { tabId: tab, text }).catch((e) => (/unknown op/.test(e.message) ? { old: true } : {}));
     if (seen.old && text) return { textUnsupported: true };
+    const doneClicked = marks.doneClicked(tab);
+    // For --until-text, the page may have moved on between listing the tab and
+    // asking it: then the address and the answer could be from different
+    // pages, so this look says nothing. Done doesn't care.
+    if (text && !doneClicked) {
+      const after = await call(await ownerOf(tab), 'tabs').then((all) => all.find((x) => x.tabId === tab)).catch(() => null);
+      if (!after || after.url !== t.url) return { unknown: true };
+      Object.assign(t, { status: after.status, loadError: after.loadError });
+    }
     return {
       url: t.url,
       title: t.title,
@@ -2073,7 +3302,7 @@ const commands = {
       bear: t.bear,
       signInForm: seen.signInForm,
       text: seen.text,
-      doneClicked: marks.doneClicked(tab),
+      doneClicked,
     };
   },
 
@@ -2131,6 +3360,44 @@ const commands = {
   },
 };
 
+// Two BrowserBear extensions in one Chrome profile (the Web Store's 0.3.8 next
+// to the unpacked one in mike@gangbusters.io, 19 Nov 2026) both say hello and
+// both answer for the same tabs. Each keeps its own BrowserBear window, so
+// which tabs are agents' depends on which copy is asked, and moving tabs
+// between them broke more than it fixed (two reviews' worth). So they're only
+// found and named, for the user to remove one: tab ids are shared across a
+// whole Chrome, so two hosts that list the same ones are in the same profile.
+// instance -> the other copy's instance, both ways.
+const twins = new Map();
+const versionOf = (v) => String(v || '').split('.').map((n) => Number(n));
+function newer(a, b) {
+  const [x, y] = [versionOf(a.version), versionOf(b.version)];
+  if (x.some(isNaN) || y.some(isNaN)) return null;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0) ? a : b;
+  return null;
+}
+async function findTwins(p) {
+  if (!p.email || p.instance === AGENT_INSTANCE) return;
+  const others = [...profiles.values()].filter((q) => q !== p && q.email === p.email && q.instance !== AGENT_INSTANCE);
+  if (!others.length) return;
+  const ids = (q) => call(q, 'tabs', {}, 5_000).then((tabs) => new Set(tabs.map((t) => t.tabId)), () => null);
+  const mine = await ids(p);
+  for (const q of others) {
+    const theirs = await ids(q);
+    if (!mine?.size || !theirs || ![...mine].some((id) => theirs.has(id))) continue;
+    twins.set(p.instance, q.instance);
+    twins.set(q.instance, p.instance);
+    log(`two BrowserBear extensions in ${describe(p)}: ${p.version} and ${q.version}`);
+  }
+}
+
+// --profile <email> with both copies of a pair connected: the newer one, as
+// it's the one new tabs should get. Anything else is still ambiguous.
+function twinPick(hits) {
+  if (hits.length !== 2 || twins.get(hits[0].instance) !== hits[1].instance) return null;
+  return newer(hits[0], hits[1]) || hits[0];
+}
+
 function onHostMessage(profile, msg) {
   if (profiles.get(profile.instance) !== profile) return; // a replaced host's late reply/event
   if (msg.type === 'event') {
@@ -2147,6 +3414,8 @@ function onHostMessage(profile, msg) {
     }
     if (msg.event === 'dialogClosed') state(msg.tabId).dialog = null; // you answered it yourself
     if (msg.event === 'detached') log('detached', msg.tabId, msg.reason);
+    // See send(): what an error after this can say happened.
+    if (msg.event === 'detached' && msg.reason === 'canceled_by_user') state(msg.tabId).cutOffAt = Date.now();
     if (msg.event === 'detached') state(msg.tabId).dialog = null;
     // The buttons on the pill in an agent's tab.
     if (msg.event === 'mark' && msg.action === 'open') marks.open(msg.tabId);
@@ -2183,20 +3452,58 @@ class FillStopped extends Error {}
 
 // Tabs fill has typed into: the page it typed on, and the fields, so the
 // values can't be read straight back with eval, cdp or a snapshot.
-const filledTabs = new Map(); // tabId -> { loaderId, nodes: Set<backendNodeId> }
+// Kept on disk, as the service restarts by itself when its code changes, and
+// forgetting would let eval or secret read a filled password straight back
+// (Codex's review, 19 Nov).
+// Written whole and renamed in. One that can't be read back (not just
+// missing) means BrowserBear can't tell which pages fill typed on, so reading
+// pages back is off everywhere until it's sorted (fillUnknown).
+const FILLED = path.join(HOME, 'filled-tabs.json');
+let fillUnknown = false;
+const filledTabs = new Map((() => {
+  try {
+    return JSON.parse(fs.readFileSync(FILLED, 'utf8')).map(([tab, f]) => [tab, { loaderId: f.loaderId, nodes: new Set(f.nodes) }]);
+  } catch (e) {
+    if (e.code !== 'ENOENT') fillUnknown = true;
+    return [];
+  }
+})()); // tabId -> { loaderId, nodes: Set<backendNodeId> }
+const saveFilled = () => {
+  const tmp = `${FILLED}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify([...filledTabs].map(([tab, f]) => [tab, { loaderId: f.loaderId, nodes: [...f.nodes] }])), { mode: 0o600 });
+    fs.renameSync(tmp, FILLED);
+    return true;
+  } catch (e) {
+    // Not saved: this service still knows, but one restarted wouldn't.
+    fillUnknown = true;
+    fs.rmSync(tmp, { force: true });
+    log('cannot save filled tabs:', e.message);
+    return false;
+  }
+};
+// Tabs fill is typing into right now, before protectFilled knows its fields,
+// and how many fills each has had, so a read that a fill ran alongside is
+// withheld even if the tab has moved on since (Codex's review).
+const fillingTabs = new Set();
+const fillCount = new Map();
 function protectFilled(tabId, loaderId, nodes) {
   const was = filledTabs.get(tabId);
   const set = was && was.loaderId === loaderId ? was.nodes : new Set();
   for (const n of nodes) set.add(n);
   filledTabs.set(tabId, { loaderId, nodes: set });
+  return saveFilled();
 }
 // The filled fields' ids while the tab is still on the page fill typed on.
 async function stillFilled(tabId) {
   const f = filledTabs.get(tabId);
   if (!f) return null;
   const now = await cdp(tabId, 'Page.getFrameTree').then((r) => r.frameTree.frame.loaderId, () => null);
+  // Only the record this looked at: a fill since may have made a newer one.
   if (now && now !== f.loaderId) {
+    if (filledTabs.get(tabId) !== f) return filledTabs.get(tabId)?.nodes || null;
     filledTabs.delete(tabId);
+    saveFilled();
     return null;
   }
   return f.nodes;
@@ -2283,12 +3590,13 @@ async function onClientMessage(conn, msg) {
     // Left as text when it isn't a number: handoff also takes a URL.
     if (/^\d+$/.test(String(args.tab))) args.tab = Number(args.tab);
     // reload with no profile only reloads the extension where it's running.
-    if (['eval', 'cdp'].includes(msg.cmd) && typeof args.tab === 'number' && (await stillFilled(args.tab))) {
-      throw new Error(`${msg.cmd} is off in tab ${args.tab} until it leaves the page fill signed in on, so what was filled can't be read back. snap, click and key still work`);
-    }
     if (agentOnlyOn() && !['status', 'profiles'].includes(msg.cmd) && !(msg.cmd === 'reload' && !args.profile)) await keepToAgentChrome(msg.cmd, args);
+    let owner = null;
     if (typeof args.tab === 'number' && (USES[msg.cmd] || msg.cmd === 'close')) {
-      const owner = await whose(args.tab);
+      owner = await whose(args.tab);
+      // Before any refusal below: a tab that's become the user's loses the
+      // emulation even when the command on it is refused (Codex's review).
+      await unlessAgents(args.tab, owner);
       // Only a tab known to be an agent's closes without asking. Commands that
       // change a page still go through on an extension too old to say whose a
       // tab is (before 0.3.5), as they always have.
@@ -2310,13 +3618,43 @@ async function onClientMessage(conn, msg) {
       if (USES[msg.cmd] && owner.who && owner.who !== 'user') {
         using = args.tab;
         panel.remember(using, msg.thread, owner.p.instance);
-        marks.begin(using, msg.thread, USES[msg.cmd](args));
+        marks.begin(using, msg.thread, redact(USES[msg.cmd](args)));
       }
     }
+    // Raw cdp that got past the refusals talks to the page anyway, so it turns
+    // it off whether or not this service remembers turning it on (one
+    // restarted since, Codex's review). A refused one never touches the page.
+    if (msg.cmd === 'cdp' && owner) await unlessAgents(args.tab, owner, { always: true });
+    // After the ownership checks, so a tab that's become the user's loses its
+    // emulation even on a page eval is off on (Codex's review).
+    // Asked again once it's done, in case fill typed while it ran: what it
+    // read, or its error, could hold the password (Codex's review).
+    const readsBack = ['eval', 'cdp', 'secret'].includes(msg.cmd) && typeof args.tab === 'number';
+    const refuseIfFilled = async () => {
+      if (!readsBack) return;
+      if (fillUnknown) throw new Error(`${msg.cmd} is off: BrowserBear lost track of which pages 1Password fill typed on (${FILLED} couldn't be read or saved), so nothing is read back from any tab. Once the signed-in tabs have moved on, the user can delete that file`);
+      if (fillingTabs.has(args.tab) || (await stillFilled(args.tab))) throw new Error(`${msg.cmd} is off in tab ${args.tab} until it leaves the page fill signed in on, so what was filled can't be read back. snap, click and key still work`);
+    };
+    // Counted before the first check, so a fill during it is caught too.
+    const fillsBefore = fillCount.get(args.tab);
+    await refuseIfFilled();
+    let note;
+    if (typeof args.tab === 'number' && WAKES.has(msg.cmd)) {
+      if (await wake(args.tab, { draw: LOOKS_FIRST.has(msg.cmd), owner })) note = hiddenNote(args.tab);
+    } else if (typeof args.tab === 'number' && msg.cmd === 'goto' && owner && agentsNow(owner)) {
+      // So the next page loads unthrottled. Straight to Chrome, with no look at
+      // the page first: goto is the way out of a page that's stuck, and a look
+      // would wait 20 s on it and then block the navigation (Codex's review).
+      await emulateFocus(args.tab).catch(() => {});
+    }
     if (typeof args.tab === 'number' && (USES[msg.cmd] || msg.cmd === 'close')) working((worked = args.tab), 1);
-    conn.write(line({ id: msg.id, ok: true, result: await fn(args) }));
+    const result = await fn(args).then((r) => ({ r }), (e) => ({ e }));
+    if (readsBack && fillCount.get(args.tab) !== fillsBefore) throw new Error(`${msg.cmd} in tab ${args.tab} ran while 1Password fill was signing in there, so what it read is withheld. Run it again`);
+    await refuseIfFilled();
+    if (result.e) throw result.e;
+    conn.write(line({ id: msg.id, ok: true, result: msg.cmd === 'secret' ? result.r : redact(result.r), note }));
   } catch (e) {
-    conn.write(line({ id: msg.id, ok: false, error: e.message }));
+    conn.write(line({ id: msg.id, ok: false, error: redact(e.message) }));
   } finally {
     busy--;
     if (worked !== null) working(worked, -1);
@@ -2341,9 +3679,10 @@ const server = net.createServer((conn) => {
           old.pending.clear();
           old.conn.destroy();
         }
-        profile = { instance: msg.instance, email: msg.email, name: msg.name || known.name || menuNames.get(msg.email), menuName: menuNames.get(msg.email), dir: known.dir, browser: msg.browser, conn, pending: new Map() };
+        profile = { instance: msg.instance, email: msg.email, name: msg.name || known.name || menuNames.get(msg.email), menuName: menuNames.get(msg.email), dir: known.dir, browser: msg.browser, version: msg.version, conn, pending: new Map() };
         profiles.set(msg.instance, profile);
         log('hello from', describe(profile), msg.version);
+        findTwins(profile).catch((e) => log('cannot compare twins:', e.message));
         marks.resend();
         // The name agents will find this profile by, for the setup page.
         // Older extensions answer it with an "unknown op" error that has no
@@ -2365,6 +3704,10 @@ const server = net.createServer((conn) => {
         w.reject(new Error(`${describe(profile)} disconnected`));
       }
       profiles.delete(profile.instance);
+      twins.delete(twins.get(profile.instance));
+      twins.delete(profile.instance);
+      seen.drops.set(profile.instance, Date.now());
+      saveSeen(true);
       log('gone', describe(profile));
     }
   });

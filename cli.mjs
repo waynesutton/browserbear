@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { HOME, SOCKET, line, lineReader } from './service/wire.mjs';
 import { createHandoffWatch } from './service/handoff-wait.mjs';
@@ -17,22 +18,58 @@ const USAGE = `browserbear: let agents use your real Chrome profiles
   browserbear open <url> --profile p [--id]     --id: print only the new tab's id. Use that id from then on,
                                                 never a grep of tabs: the user may have the same page open
   browserbear claim <text|tab> [--profile p]    find one of the user's open tabs by URL, title or id, to work in
-  browserbear snap <tab> [--full]               what's on the page (a diff after the first look)
+  browserbear snap <tab> [--full]               what's on the page (a diff after the first look). Plain elements
+                                                the page takes clicks on (a <div> with a handler) are "clickable"
   browserbear click <tab> <ref> [--script]       --script: a script click, for pages that ignore real ones
                                                 (a link that ignores a real click gets one by itself)
+  browserbear click <tab> --text <text> | --css <selector> [--nth n]
+                                                for what snap doesn't list: a real click on the element with that
+                                                text (exactly, else containing it) or matching that selector, after
+                                                hovering it. One hidden until hovered (a card's "Create New") is
+                                                shown by hovering what's around it. Looks in iframes too (Google
+                                                Drive's share dialog is one). Several matches is an error
+                                                listing them, unless --nth picks one. Prints the ref it got.
+                                                --reveal <text>: click what has that text first, for options a
+                                                card or menu only shows once it's clicked (skipped if they show)
+                                                --script: no hovering; a hidden match (a collapsed side menu's
+                                                link) is clicked by script where it is, without showing it
+  browserbear hover <tab> <ref> | --text <text> | --css <selector> [--nth n]
+                                                put the pointer over it, for menus and buttons that show on hover
   browserbear type <tab> <ref|-> <text> [--submit] [--replace]
-                                                fails if the text does not end up in the field
-  browserbear key <tab> <key>                   Enter, Escape, Tab, Meta+a, Shift+Enter (a line break), ...
+                                                fails unless the field ends up holding the text, with nothing
+                                                added but formatting (spaces, commas, dashes; none of the
+                                                text's own signs or separators lost). A page that
+                                                changes inserted text (a mask adding its own letters) gets it
+                                                again as real key presses, if the field was empty
+  browserbear key <tab> <key>                   Enter, Escape, Tab, Home, End, F1-F12, Meta+a, Shift+Enter (a line
+                                                break), ... A name it doesn't know is an error, never typed
   browserbear goto <tab> <url>
   browserbear read <tab>                        the page's text
   browserbear shot <tab> [file]                 screenshot, prints the PNG path
-  browserbear eval <tab> <js>
+  browserbear eval <tab> <js>                   the result alone on stdout; notes go to stderr
   browserbear upload <tab> <ref|selector> <file...>
                                                 the file input, or the button or label that opens one
                                                 ("Choose files"); snap lists hidden inputs as file-input
-  browserbear download <tab> <url> [filename]
+  browserbear download <tab> <url> [filename] [--to <dir|file>]
+                                                fetches with the tab's sign-in and saves it under BrowserBear's
+                                                folder (~/Library/Application Support/BrowserBear/out/downloads),
+                                                never ~/Downloads, which macOS keeps agents out of. --to moves it
+                                                somewhere of yours. Prints the path, size and type: a sign-in
+                                                page saved as text/html means the link needed more than the cookies
+  browserbear secret <tab> <ref> | --css <selector> | --text <text> --to <file> [--replace]
+                                                writes a key or token shown in the page (a field's value or an
+                                                element's text, in iframes too) to a file only you can read
+                                                (made in a 700 folder if it's new), and prints only its length
+                                                and last 4 characters, so it never goes through your output.
+                                                --replace writes over a key file that's there. Keys in common
+                                                formats (AIza…, AQ.…, sk-…, ghp_…) are blanked in everything else
+                                                BrowserBear prints
   browserbear dialog <tab> accept|dismiss [text]
   browserbear show <tab>                        bring a tab forward in its window (real clicks need it)
+                                                A tab behind another is hidden, and Chrome slows its timers, so
+                                                pages that draw on them load slowly. Every command wakes an agent's
+                                                tab without bringing anything forward; one of the user's own stays
+                                                hidden, and says so on stderr, until show
   browserbear handoff <tab|url>                 before asking the user to do something in a tab (sign in,
                                                 pay, approve): brings the tab's window to the front, in their own
                                                 Chrome or the agents' browser. A URL finds the agent tab on that page.
@@ -43,14 +80,18 @@ const USAGE = `browserbear: let agents use your real Chrome profiles
                                                 that isn't a sign-in, or they clicked Done in the panel or tab, or
                                                 moved it back to BrowserBear's window. For a page whose address
                                                 won't change, or a checkout with several steps, say what finished
-                                                looks like: --until-url (* is a wildcard) or --until-text.
-                                                Exits 0 when finished, 2 if they closed the tab, 124 at the timeout
+                                                looks like: --until-url (* is a wildcard), --until-text, or both,
+                                                which then must both be true (that address with that text on it).
+                                                Match the page they end on, not the one they start on: if it's
+                                                already true in the first few seconds, it stops with an error.
+                                                Exits 0 when finished, 1 if --until was already true at the start,
+                                                2 if they closed the tab, 124 at the timeout
                                                 (default 20 minutes; run it again to keep waiting).
   browserbear close <tab> [--user-tab]          only closes a tab an agent opened, unless --user-tab
   browserbear release <tab>                     take BrowserBear's marks off a tab and let go of it
 
 The user's own tabs (not opened by an agent, or handed to them) can be looked at with snap, read, shot
-and eval. click, type, key, goto, upload and dialog need claim first, or --user-tab, and only when the
+and eval. click, hover, type, key, goto, upload and dialog need claim first, or --user-tab, and only when the
 user asked for work in that tab. close refuses them unless --user-tab, so only when they asked for it.
   browserbear reload [--profile p]              reload the extension after changing it (all profiles by default)
   browserbear status
@@ -76,7 +117,7 @@ function parse(argv) {
       const next = argv[i + 1];
       // --group is gone (Chrome kept every group on the bookmarks bar), but
       // still eats its value so old commands don't read it as a URL.
-      if (next !== undefined && !next.startsWith('--') && ['profile', 'group', 'until-url', 'until-text', 'timeout', 'item'].includes(key)) flags[key] = argv[++i];
+      if (next !== undefined && !next.startsWith('--') && ['profile', 'group', 'until-url', 'until-text', 'timeout', 'item', 'to', 'css', 'text', 'nth', 'reveal'].includes(key)) flags[key] = argv[++i];
       else flags[key] = true;
     } else pos.push(a);
   }
@@ -100,7 +141,8 @@ function argsFor(cmd, pos, flags) {
     case 'snap':
       return { tab: a, full: !!flags.full };
     case 'click':
-      return { tab: a, ref: b, script: !!flags.script };
+    case 'hover':
+      return { tab: a, ref: b, css: flags.css, text: flags.text, nth: flags.nth === undefined ? undefined : flags.nth === true ? NaN : Number(flags.nth), script: cmd === 'click' && !!flags.script, reveal: cmd === 'click' ? flags.reveal : undefined };
     case 'type':
       return { tab: a, ref: b === '-' ? undefined : b, text: rest.join(' '), submit: !!flags.submit, replace: !!flags.replace };
     case 'key':
@@ -126,6 +168,8 @@ function argsFor(cmd, pos, flags) {
       return { tab: a, ref: b, files: rest };
     case 'download':
       return { tab: a, url: b, filename: rest[0] };
+    case 'secret':
+      return { tab: a, ref: b, css: flags.css, text: flags.text, nth: flags.nth === undefined ? undefined : flags.nth === true ? NaN : Number(flags.nth) };
     case 'dialog':
       return { tab: a, action: b, text: rest.join(' ') || undefined };
     default:
@@ -143,6 +187,8 @@ function request(msg, { attempt = 0 } = {}) {
       lineReader((reply) => {
         answered = true;
         s.end();
+        // A note goes to stderr, so it never mixes into what eval returns.
+        if (reply.note) console.error(`browserbear: ${reply.note}`);
         reply.ok ? resolve(reply.result) : reject(new Error(reply.error));
       }),
     );
@@ -209,6 +255,74 @@ async function handoffAndWait({ tab, untilUrl, untilText, timeoutS }) {
   return 124;
 }
 
+// download --to: done here rather than in the service, as the agent may be
+// able to write where the service (started by Chrome) can't, and vice versa.
+// A folder (one that exists, or ends in /) keeps the file's own name, with
+// " (2)" and so on if that's taken: the name can come from the server, which
+// shouldn't get to replace a file of the agent's (Codex review, 16 Nov). A
+// file path that's already there is an error, never overwritten.
+function moveTo(from, to) {
+  if (to === true) throw new Error('--to needs a folder or file path');
+  let dest = path.resolve(to);
+  const intoDir = to.endsWith('/') || fs.statSync(dest, { throwIfNoEntry: false })?.isDirectory();
+  if (intoDir) fs.mkdirSync(dest, { recursive: true });
+  const { name, ext } = path.parse(path.basename(from));
+  for (let n = 1; ; n++) {
+    const target = intoDir ? path.join(dest, n === 1 ? name + ext : `${name} (${n})${ext}`) : dest;
+    try {
+      fs.copyFileSync(from, target, fs.constants.COPYFILE_EXCL);
+      dest = target;
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      if (!intoDir) throw new Error(`--to: ${target} is already there; the download is still at ${from}`);
+    }
+  }
+  fs.rmSync(from);
+  // Only the download's own folder in BrowserBear's, never Downloads or anywhere
+  // an older service saved it.
+  if (path.dirname(path.dirname(from)) === path.join(HOME, 'out', 'downloads')) fs.rmdirSync(path.dirname(from));
+  return dest;
+}
+
+// secret --to: the key goes from the service straight into the file, here, so
+// it's never printed. A file only its owner can read, in a folder only they
+// can open if it's made here, written whole and renamed in. Something already
+// there is replaced only with --replace (a rotated key), and only if it's a
+// file: --to ~/.zshrc by mistake shouldn't eat it.
+function writeSecret(value, to, replace) {
+  const dest = path.resolve(to.replace(/^~(?=\/|$)/, process.env.HOME));
+  const there = fs.lstatSync(dest, { throwIfNoEntry: false });
+  if (there && !replace) throw new Error(`--to: ${dest} is already there; add --replace to write the new key over it`);
+  if (there && !there.isFile()) throw new Error(`--to: ${dest} isn't a plain file, so the key wasn't written there`);
+  fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+  // A name nothing else has, made here or not at all, so cleaning up never
+  // removes someone else's file (Codex's review).
+  const tmp = `${dest}.${randomBytes(6).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    // Inside the try, so a write that fails part way (a full disk) doesn't
+    // leave part of the key behind (Codex's review).
+    try {
+      fs.writeFileSync(fd, value + '\n');
+    } finally {
+      fs.closeSync(fd);
+    }
+    // Without --replace, a link fails if the name was taken since the check
+    // above, rather than a rename quietly replacing it.
+    if (replace) fs.renameSync(tmp, dest);
+    else fs.linkSync(tmp, dest);
+  } catch (e) {
+    if (e.code === 'EEXIST') e.message = `--to: ${dest} is already there; add --replace to write the new key over it`;
+    throw e;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  // A short one would be mostly given away by its end.
+  const end = value.length >= 16 ? `, ending ${value.slice(-4)}` : '';
+  return `wrote the key (${value.length} characters${end}) to ${dest}, readable only by you`;
+}
+
 // exitCode rather than process.exit(): exiting inside the top-level await
 // makes Node print "Detected unsettled top-level await" under every error.
 const { cmd, pos, flags } = parse(process.argv.slice(2));
@@ -240,17 +354,25 @@ if (cmd === 'agent-only') {
   process.exitCode = cmd && cmd !== 'help' ? 1 : 0;
 } else {
   try {
-    if (cmd === 'handoff' && (flags.wait || flags['until-url'] || flags['until-text'])) {
+    if (cmd === 'handoff' && (flags.wait || flags['until-url'] !== undefined || flags['until-text'] !== undefined)) {
       const timeoutS = flags.timeout === undefined ? DEFAULT_WAIT_S : Number(flags.timeout);
       if (!(timeoutS > 0)) throw new Error(`--timeout takes a number of seconds, not ${flags.timeout}`);
-      for (const f of ['until-url', 'until-text']) if (flags[f] === true) throw new Error(`--${f} needs a value`);
+      for (const f of ['until-url', 'until-text']) if (flags[f] === true || flags[f]?.trim() === '') throw new Error(`--${f} needs a value`);
       process.exitCode = await handoffAndWait({ tab: args.tab, untilUrl: flags['until-url'], untilText: flags['until-text'], timeoutS });
     } else {
       // Which Threadbear thread is asking, so the tabs it uses carry its name
       // (service/marks.mjs). Unset outside Threadbear: the tab says "agent".
+      if (cmd === 'secret' && (typeof flags.to !== 'string' || !flags.to)) throw new Error('secret needs --to <file> to write the key to, e.g. --to ~/.config/gemini/api-key');
       const result = await request({ id: 1, cmd, args, thread });
-      if (cmd === 'open' && flags.id) console.log(openedId(result));
-      else console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+      if (cmd === 'secret') {
+        if (typeof result?.secret !== 'string') throw new Error('the BrowserBear service is older than this command; try again in a few seconds, once it has restarted');
+        // Never the result itself: that's the key.
+        console.log(writeSecret(result.secret, flags.to, !!flags.replace));
+      } else {
+        if (cmd === 'download' && flags.to) result.path = moveTo(result.path, flags.to);
+        if (cmd === 'open' && flags.id) console.log(openedId(result));
+        else console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+      }
     }
   } catch (e) {
     if (cmd === 'open' && flags.id && openedId(e.message)) console.log(openedId(e.message));

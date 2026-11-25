@@ -6,7 +6,7 @@
 //  - says hello with the profile's signed-in account, so agents can ask for
 //    "Work" instead of a number that changes between connects,
 //  - runs a handful of ops: list/open/close tabs, raw CDP through
-//    chrome.debugger, downloads,
+//    chrome.debugger,
 //  - draws the marks on agents' tabs (the thread's name and a pill).
 
 const HOST = 'dev.browserbear.host';
@@ -22,7 +22,7 @@ const attached = new Map(); // tabId -> idle-detach timer
 // session once asked (Target.setAutoAttach), and commands for it go with its
 // sessionId. tabId -> Map(sessionId -> { targetId, url, parent sessionId })
 const frameSessions = new Map();
-const autoAttached = new Set(); // tabIds whose session has asked for them
+const autoAttached = new Map(); // tabId -> the promise of its session asking for them
 const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }] };
 // How far the chain to the Mac gets, for the setup page. An error is kept
 // through the 2 s retries until the host really answers, so the page doesn't
@@ -223,18 +223,35 @@ const ops = {
   // it to your bookmarks bar, and syncs it to your other devices. Agents'
   // groups ("poddle", "crypto", two "poddle"s...) piled up there with no
   // extension API to delete them (30 Oct). An old caller's `group` is ignored.
+  //
+  // The tab starts on about:blank and then goes to the page, as one you open
+  // yourself starts on the New Tab page. A page may close a tab with only one
+  // page in its history (window.close(), which Chrome allows for popups), and
+  // Zoho Campaigns' Save did that to agents' tabs on 19 Nov 2026, twice. The
+  // tab was the only one in that profile, so the profile shut down with it.
+  // Only for web and file pages: about: and chrome: pages don't close
+  // themselves, and moving about:blank to about:blank#x never came back.
   async open({ url }) {
+    const viaBlank = /^(https?|file):/i.test(url);
+    const first = viaBlank ? 'about:blank' : url;
     const win = await bearWindow();
     let tab;
     if (win) {
       await ungroupAll(win.id);
-      tab = await chrome.tabs.create({ url, active: true, windowId: win.id });
+      tab = await chrome.tabs.create({ url: first, active: true, windowId: win.id });
     } else {
-      const made = await chrome.windows.create({ url, focused: false, width: 1280, height: 900 });
+      const made = await chrome.windows.create({ url: first, focused: false, width: 1280, height: 900 });
       await chrome.storage.session.set({ bearWindow: made.id });
       tab = made.tabs[0];
     }
-    return tabInfo(await waitForLoad(tab.id));
+    if (!viaBlank) return tabInfo(await waitForLoad(tab.id));
+    // Blank's own load finishes first, so it isn't taken for the page's.
+    await waitForLoad(tab.id, 5_000);
+    // A URL Chrome won't take mustn't leave a blank tab no one has the id of.
+    return ops.navigate({ tabId: tab.id, url }).catch(async (e) => {
+      await chrome.tabs.remove(tab.id).catch(() => {});
+      throw e;
+    });
   },
 
   // Navigates without the debugger, which Chrome won't attach to a tab on one
@@ -273,8 +290,25 @@ const ops = {
 
   async close({ tabId }) {
     await detach(tabId);
-    await chrome.tabs.remove(tabId);
+    closing.add(tabId);
+    await chrome.tabs.remove(tabId).catch((e) => {
+      closing.delete(tabId);
+      throw e;
+    });
     return true;
+  },
+
+  // Why a tab that has gone went, for the service's error to an agent that
+  // still holds its id. Null when it didn't close in this profile this run.
+  async closed({ tabId }) {
+    await gone;
+    return (await chrome.storage.session.get('closedTabs')).closedTabs?.[tabId] ?? null;
+  },
+
+  // When this profile last started (Chrome starting, or the profile opening
+  // again): tab ids from before then mean nothing now.
+  async started() {
+    return (await chrome.storage.local.get('startedAt')).startedAt ?? null;
   },
 
   // For when the agent wants you to do something in a tab (sign in, pay,
@@ -308,10 +342,10 @@ const ops = {
   // scripting rather than the debugger, which would put Chrome's bar up and
   // clear your password manager's menu while you sign in. Says only yes or no:
   // nothing from the page comes back. Every frame, as sign-ins and card forms
-  // are often in one. A page that can't be scripted gives null, not "no".
+  // are often in one. A page that can't be scripted gives null, not "no", for both.
   async probe({ tabId, text }) {
     const frames = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: probePage, args: [text ?? null] }).catch(() => []);
-    if (!frames.length) return { signInForm: null, text: false };
+    if (!frames.some((f) => f.result != null)) return { signInForm: null, text: null };
     return { signInForm: frames.some((f) => f.result?.signInForm), text: frames.some((f) => f.result?.text) };
   },
 
@@ -370,17 +404,33 @@ const ops = {
   // The tab's cross-origin iframes, each with the sessionId cdp takes for it.
   async frames({ tabId }) {
     await attach(tabId);
-    if (!autoAttached.has(tabId)) {
-      autoAttached.add(tabId);
-      try {
+    // One ask per debugger session, which every frames request in that session
+    // waits on, so a second request doesn't answer before the frames arrive.
+    // forgetFrames drops it whenever the session changes (attach, detach,
+    // Chrome cutting us off), so the promise also says which session it was.
+    let asking = autoAttached.get(tabId);
+    if (!asking) {
+      asking = (async () => {
         await chrome.debugger.sendCommand({ tabId }, 'Target.setAutoAttach', AUTO_ATTACH);
-      } catch (e) {
-        autoAttached.delete(tabId);
-        throw e;
-      }
-      // The frames already there arrive as events just after.
-      await new Promise((r) => setTimeout(r, 150));
+        // The frames already there arrive as events just after.
+        await new Promise((r) => setTimeout(r, 150));
+      })();
+      autoAttached.set(tabId, asking);
+      asking.catch(() => autoAttached.get(tabId) === asking && autoAttached.delete(tabId));
     }
+    const cutOff = () => new Error(`Debugger is not attached to the tab with id: ${tabId}. (Chrome cut it off)`);
+    try {
+      await asking;
+    } catch (e) {
+      // Cut off (see attach()): only a look, so it's safe to try again.
+      if (/Detached while handling|not attached/.test(String(e?.message))) throw cutOff();
+      throw e;
+    }
+    // Cut off while waiting: the list is empty because the session ended, not
+    // because the page has no frames. Checked by session, not by being attached
+    // or asked at all: a newer session (another request's) may have attached
+    // and asked since, and its frames haven't arrived (Codex's review, 17 Nov 2026).
+    if (autoAttached.get(tabId) !== asking) throw cutOff();
     return [...(frameSessions.get(tabId) || [])].map(([sessionId, f]) => ({ sessionId, ...f }));
   },
 
@@ -401,13 +451,41 @@ const ops = {
     return true;
   },
 
-  // Saves into Chrome's download folder (optionally a subfolder of it) and
-  // waits for the file, so the agent gets a real path back.
-  async download({ url, filename }) {
-    const id = await chrome.downloads.download({ url, filename, conflictAction: 'uniquify' });
-    return waitForDownload(id);
+  // download: fetches the file here, with this profile's cookies and no CORS
+  // in the way (the host permission covers every site), and hands the bytes
+  // to the service in chunks, which writes the file. Not chrome.downloads:
+  // that can only save into ~/Downloads, which macOS keeps agents out of, so
+  // they got a path they couldn't open.
+  async fetchFile({ url }) {
+    const r = await fetch(url, { credentials: 'include' });
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText} from ${r.url || url}`);
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // Dropped after a while in case the service never comes back for it.
+    fetched.set(id, { bytes, timer: setTimeout(() => fetched.delete(id), FETCHED_MS) });
+    return { id, size: bytes.length, type: r.headers.get('content-type'), disposition: r.headers.get('content-disposition'), url: r.url };
+  },
+
+  async fetchChunk({ id, offset, length }) {
+    const f = fetched.get(id);
+    if (!f) throw new Error('that download is gone from the extension (it was kept for 5 minutes)');
+    const end = Math.min(offset + length, f.bytes.length);
+    if (end >= f.bytes.length) {
+      clearTimeout(f.timer);
+      fetched.delete(id);
+    }
+    return toBase64(f.bytes.subarray(offset, end));
   },
 };
+
+const fetched = new Map(); // fetchFile id -> the bytes the service hasn't taken yet
+const FETCHED_MS = 5 * 60_000;
+
+function toBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
 
 // ---- Marks on agents' tabs ----
 // The tab's title becomes "🐻 thread · page title" and its icon gets a dot,
@@ -440,6 +518,25 @@ chrome.tabs.onUpdated.addListener(async (tabId, change) => {
   // way (a cast to the Browser panel, a click), put it back out of the way.
   if (showTimers.has(tabId)) await setMarkHidden(tabId, true);
 });
+
+// Tabs that closed this run, and why, as far as Chrome says: the last 100.
+// Chrome doesn't say whether you closed a tab or its page did (window.close()
+// in a popup), only whether its whole window went.
+const closing = new Set(); // tabs the close op is closing
+let gone = Promise.resolve();
+chrome.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
+  const why = closing.delete(tabId) ? 'browserbear' : isWindowClosing ? 'window' : 'chrome';
+  gone = gone.then(async () => {
+    const { closedTabs = {} } = await chrome.storage.session.get('closedTabs');
+    closedTabs[tabId] = { at: Date.now(), why };
+    // Oldest first by when they closed: a low id can be a tab that was open a long time.
+    const ids = Object.keys(closedTabs).sort((a, b) => closedTabs[a].at - closedTabs[b].at);
+    for (const id of ids.slice(0, Math.max(0, ids.length - 100))) delete closedTabs[id];
+    await chrome.storage.session.set({ closedTabs });
+  }).catch((e) => console.warn('browserbear: cannot note a closed tab', e));
+});
+
+chrome.runtime.onStartup.addListener(() => chrome.storage.local.set({ startedAt: Date.now() }));
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   loadErrors.delete(tabId);
@@ -678,11 +775,13 @@ async function ungroupAll(windowId) {
 }
 
 function waitForLoad(tabId, timeoutMs = 30_000) {
-  return new Promise((resolve) => {
-    const done = async () => {
+  return new Promise((resolve, reject) => {
+    const done = () => {
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(listener);
-      resolve(await chrome.tabs.get(tabId));
+      chrome.tabs.onRemoved.removeListener(removed);
+      // The tab may have closed meanwhile: that's an error, not a hang.
+      chrome.tabs.get(tabId).then(resolve, reject);
     };
     const listener = (id, change) => {
       if (id === tabId && change.status === 'complete') done();
@@ -690,27 +789,11 @@ function waitForLoad(tabId, timeoutMs = 30_000) {
     // A slow page still comes back after the timeout; the agent can look at
     // it and decide, rather than getting an error.
     const timer = setTimeout(done, timeoutMs);
+    // Closed while loading: done looks it up and fails, rather than wait it out.
+    const removed = (id) => id === tabId && done();
     chrome.tabs.onUpdated.addListener(listener);
-    chrome.tabs.get(tabId).then((t) => t.status === 'complete' && done());
-  });
-}
-
-function waitForDownload(id, timeoutMs = 120_000) {
-  return new Promise((resolve, reject) => {
-    const check = async () => {
-      const [item] = await chrome.downloads.search({ id });
-      if (item?.state === 'complete') finish(() => resolve({ path: item.filename, bytes: item.fileSize }));
-      else if (item?.state === 'interrupted') finish(() => reject(new Error(`download interrupted: ${item.error}`)));
-    };
-    const finish = (fn) => {
-      clearTimeout(timer);
-      chrome.downloads.onChanged.removeListener(listener);
-      fn();
-    };
-    const listener = (delta) => delta.id === id && check();
-    const timer = setTimeout(() => finish(() => reject(new Error('download timed out'))), timeoutMs);
-    chrome.downloads.onChanged.addListener(listener);
-    check();
+    chrome.tabs.onRemoved.addListener(removed);
+    chrome.tabs.get(tabId).then((t) => t.status === 'complete' && done(), () => done());
   });
 }
 
@@ -720,10 +803,25 @@ async function attach(tabId) {
     try {
       await chrome.debugger.attach({ tabId }, '1.3');
       // So dialogs (like "Leave site?") are reported from the first command.
-      await chrome.debugger.sendCommand({ tabId }, 'Page.enable');
+      await chrome.debugger.sendCommand({ tabId }, 'Page.enable').catch((e) => {
+        // Chrome cut us off as we attached (canceled_by_user, when one of its
+        // windows can't show the "debugging this browser" bar). Said the way
+        // Chrome says it before a command is sent, so the service knows the
+        // command never ran and tries again: "Detached while handling command"
+        // would read as one that may have (Zoho, 17 Nov 2026).
+        if (/Detached while handling|not attached/.test(String(e?.message))) throw new Error(`Debugger is not attached to the tab with id: ${tabId}. (Chrome cut it off as it attached)`);
+        throw e;
+      });
     } catch (e) {
-      // Already attached by us from before a worker restart is fine.
       if (!String(e?.message).includes('Another debugger is already attached')) throw e;
+      // Fine if it's ours from before a worker restart, which a command shows.
+      // It may be another's: DevTools, or a second copy of BrowserBear in this
+      // profile (the Web Store's next to an unpacked one, 19 Nov 2026), and
+      // then every command would fail as "not attached" while it's counted ours.
+      // Browser-side, so a page stuck in a dialog or a loop still answers.
+      const ours = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo').then(() => true, () => false);
+      // Worded so the service doesn't take it for Chrome cutting us off, and retry.
+      if (!ours) throw new Error(`another debugger has tab ${tabId} (DevTools open on it, or a second copy of BrowserBear in this profile: browserbear profiles says), so BrowserBear can't get in. The page itself is fine; close DevTools there, or remove the extra BrowserBear at chrome://extensions`);
     }
   }
   clearTimeout(attached.get(tabId));

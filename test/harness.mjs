@@ -1,6 +1,7 @@
 // Starts the real host (which starts the real service) with the test playing
 // the extension: onOp answers each { id, op, args } the host passes on.
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, execFile } from 'node:child_process';
@@ -64,10 +65,17 @@ export async function startBear(t, onOp, extraEnv = {}, { instance = 'inst-1' } 
 
 export const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
+// Every Chrome the tests start gets this. Without it Chrome reads its cookie key
+// from the login keychain, and on a build macOS hasn't seen before (each new
+// Playwright Chromium) that pops a "wants to use Chromium Safe Storage" password
+// prompt on Mike's screen for every launch, while the launch sits waiting on it.
+// Playwright passes it too; the tests launch Chrome themselves, so they must.
+const NO_KEYCHAIN = '--use-mock-keychain';
+
 // A real headless Chrome, and a send(method, params, sessionId) for its CDP.
 export async function headlessChrome(t) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'browserbear-chrome-'));
-  const chrome = spawn(CHROME, ['--headless', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+  const chrome = spawn(CHROME, ['--headless', NO_KEYCHAIN, '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', 'about:blank'], { stdio: 'ignore' });
   t.after(async () => {
     // Chrome keeps writing to its profile until it has really gone.
     const gone = new Promise((r) => chrome.once('exit', r));
@@ -103,12 +111,64 @@ export async function headlessChrome(t) {
     });
 }
 
-const CACHE = path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright');
-const build = fs.existsSync(CACHE) && fs.readdirSync(CACHE).filter((d) => /^chromium-\d+$/.test(d)).sort().pop();
-const cft = build && path.join(CACHE, build, 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing');
 // Playwright's Chromium, or nothing: branded Chrome won't load unpacked
-// extensions from the command line.
-export const CFT = cft && fs.existsSync(cft) ? cft : null;
+// extensions from the command line. Builds are tried newest first on a real
+// page and the first that loads it is used, so a broken install is skipped
+// rather than failing every test. (On 17 Nov chromium-1255 looked broken, but it
+// was only stuck on the keychain prompt NO_KEYCHAIN now avoids.)
+// BROWSERBEAR_CFT names one outright.
+const CACHE = path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright');
+const binaryIn = (build) => path.join(CACHE, build, 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing');
+const builds = () =>
+  (fs.existsSync(CACHE) ? fs.readdirSync(CACHE) : [])
+    .filter((d) => /^chromium-\d+$/.test(d))
+    .sort((a, b) => b.split('-')[1] - a.split('-')[1]) // numerically: 999 is older than 1000
+    .map(binaryIn)
+    .filter((f) => fs.existsSync(f));
+
+// Probing takes a few seconds a build, so each answer is kept, keyed by the
+// binary's path and when it was installed: a reinstall is asked again.
+// v2: answers from before NO_KEYCHAIN were keychain hangs, not broken builds.
+const PROBED = path.join(os.tmpdir(), 'browserbear-cft-probe-v2.json');
+
+// Whether a build loads a page from a local server headless, as the tests do.
+async function loads(binary) {
+  const server = http.createServer((req, res) => res.end('<p>browserbear-probe-ok</p>'));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'browserbear-probe-'));
+  try {
+    // --dump-dom prints the page once it's loaded. A broken build prints
+    // nothing and hangs on teardown, hence the timeout.
+    const { stdout } = await run(binary, ['--headless=new', NO_KEYCHAIN, '--no-first-run', `--user-data-dir=${profile}`, '--dump-dom', `http://127.0.0.1:${server.address().port}/`], { timeout: 30_000 }).catch((e) => e);
+    return String(stdout || '').includes('browserbear-probe-ok');
+  } finally {
+    server.close();
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+async function pickChromium() {
+  if (process.env.BROWSERBEAR_CFT) return fs.existsSync(process.env.BROWSERBEAR_CFT) ? process.env.BROWSERBEAR_CFT : null;
+  let seen = {};
+  try {
+    seen = JSON.parse(fs.readFileSync(PROBED, 'utf8'));
+  } catch {}
+  for (const binary of builds()) {
+    const key = `${binary}@${fs.statSync(binary).mtimeMs}`;
+    if (!(key in seen)) {
+      seen[key] = await loads(binary);
+      // Written whole and renamed, as test files run in parallel processes.
+      const tmp = `${PROBED}.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(seen));
+      fs.renameSync(tmp, PROBED);
+      if (!seen[key]) console.error(`harness: skipping ${binary}: it can't load a page (see test/harness.mjs)`);
+    }
+    if (seen[key]) return binary;
+  }
+  return null;
+}
+
+export const CFT = await pickChromium();
 const BEAR_ID = 'iljcldkflmlnmfhbllafbbfnchhoccok'; // from the manifest's key
 
 // The real extension in Chrome for Testing, and an inWorker(expression) that
@@ -116,7 +176,7 @@ const BEAR_ID = 'iljcldkflmlnmfhbllafbbfnchhoccok'; // from the manifest's key
 export async function extensionInChrome(t, otherExtensions = []) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'browserbear-cft-'));
   const exts = [path.join(root, 'extension'), ...otherExtensions].join(',');
-  const chrome = spawn(CFT, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', `--disable-extensions-except=${exts}`, `--load-extension=${exts}`, 'about:blank'], { stdio: 'ignore' });
+  const chrome = spawn(CFT, ['--headless=new', NO_KEYCHAIN, '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', `--disable-extensions-except=${exts}`, `--load-extension=${exts}`, 'about:blank'], { stdio: 'ignore' });
   t.after(async () => {
     const gone = new Promise((r) => chrome.once('exit', r));
     chrome.kill();

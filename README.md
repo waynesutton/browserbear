@@ -37,6 +37,20 @@ browserbear CLI (or Threadbear)
 - Snapshots list headings and things you can click or type in, with refs (`e12`) that
   stay on the same element. After the first look you get only what changed, so most
   steps cost a few hundred tokens rather than 15k.
+- Some apps build their controls from plain `<div>`, `<p>` and `<a>` with no href and
+  a script listening for clicks (Zoho Campaigns' campaign cards, sender menus and icon
+  links). Snapshots list those as `clickable`, named by their text or title: the
+  innermost one, and never one that holds a real control, so a React root listening
+  for every click doesn't swallow the page. Chrome's DOM snapshot says which elements
+  have a click listener, and `cursor: pointer` catches the ones a page handles from the
+  document. `click` and `hover` also take `--text` or `--css` (with `--nth` when several
+  match, which is otherwise an error listing them) for anything a snapshot can't name.
+  That's a real click at the element's centre after moving the pointer onto it, and
+  only something on top can be picked, so a dialog's "Delete" wins over the row's behind
+  it. A match that's hidden until hovered (a card's "Create New") is shown by hovering
+  the nearest thing around it that's drawn. Options that only show once something is
+  clicked (Zoho's "Import/Upload HTML" card) take `--reveal "<its text>"`, which clicks
+  that first, unless they're showing already, since a second click could shut them.
 - Everything that changes a page answers with that diff, so there's no separate look.
 - The extension detaches from a tab 30 s after its last command, so Chrome's "started
   debugging this browser" bar doesn't hang around.
@@ -48,16 +62,32 @@ browserbear CLI (or Threadbear)
   answers, and `read` waits for a page with a body. A button that seems to have done
   nothing gets a few seconds more before that's reported, and a tab that closes itself
   (a sign-in popup finishing) is reported as that, not as a failure or "(no change)".
+- `open` starts the tab on about:blank, as a tab you open starts on the New Tab page,
+  so the page can't `window.close()` it: Chrome allows that for a tab with one page in
+  its history, and Zoho Campaigns' Save closed agents' tabs that way. A tab id lasts
+  until Chrome quits, so ids survive the service or extension reconnecting (a command
+  waits up to 10 s for its profile to come back). A tab that has gone is reported with
+  why: closed with `close`, with its window, by the user or its page, or lost when
+  Chrome quit or crashed, along with any tab now open on the same page.
+- Two BrowserBear extensions in one Chrome profile (the Web Store's and an unpacked
+  one) both answer for its tabs, each with its own idea of which are agents'. `profiles`
+  names the pair so the older one can be removed, and `--profile <email>` opens new
+  tabs with the newer one. An attach that finds another debugger on the tab says so,
+  rather than taking it for its own.
 - `type` into a code split across one-character boxes fills the row one character per
   box, leaving out spaces and dashes, and reads it back.
 - `type` reads the field back. If inserted text changed nothing after a couple of
   seconds it uses real key presses, as a masked amount field needs, and if the field
-  still hasn't changed, doesn't end up with the text in it, or has it in twice, that's
-  an error, before any `--submit`. With `-`, it won't fall back to keys once focus has
+  still hasn't changed, doesn't end up with the text in it, has it in twice, or has
+  anything the page added beyond formatting (spaces, thousands commas, dashes between
+  digits) or a typed character lost or moved (a sign, a decimal point or comma), that's
+  an error, before any `--submit`. An empty field whose page changed the inserted text
+  (eToro's SWIFT box put its own "AU" in front) is cleared and gets real keys instead. With `-`, it won't fall back to keys once focus has
   left the field. A rich editor's text is printed, since the snapshot doesn't show it.
 - `type --replace` puts the text in over a selection as one edit, since a controlled
   field can restore its old value the moment it's emptied. It then reads the field back
-  and fails, before any `--submit`, unless it holds exactly that text.
+  and fails, before any `--submit`, unless it holds that text, give or take spaces,
+  commas and dashes. Inserted text the page changed gets real keys, as with `type`.
 - Chrome won't let a debugger into a tab holding another extension's frame (a password
   manager's inline menu), so the extension blanks those frames and gets back in. That
   needs the `scripting` permission. It has to scan the page's DOM to find them, shadow
@@ -70,11 +100,18 @@ browserbear CLI (or Threadbear)
   out of reach of the tab's debugger session. The extension and the agents' browser
   attach to each one as a child session (`Target.setAutoAttach`), and the service
   numbers its controls with the page's, under a `[frame <host>]` line where the iframe
-  is. `read` adds each frame's text, and `type -` follows focus into one. Clicks go to
+  is. `read` adds each frame's text, and `type -` follows focus into one. `--text` and
+  `--css` look in the page first, then in its drawn iframes when the page has nothing
+  drawn that matches (Google Drive's share dialog is a frame), and say which frame they
+  found it in, or which frames they looked in when nothing matched. Clicks go to
   the frame's own session at its own coordinates: sent to the tab, Chrome sometimes
   still had the frame where it was before a scroll and gave the click to the page.
 - `key Shift+Enter` adds a line break in rich editors, and `type` keeps the newlines in
   its text. Neither sends a Discord message; only `Enter` or `--submit` do.
+- `type` into a field that's hidden (no width or height)
+  uses real key presses. That's a canvas app's stand-in for the keyboard: Google Sheets
+  only starts editing a cell on a keydown, which inserted text hasn't got, so the text
+  sat in its hidden cell editor and Enter left the cell empty.
 
 ## The agents' own browser
 
@@ -113,7 +150,7 @@ browserbear open https://example.com --profile agent
 Threadbear runs it when its Browser panel finds the service down. Installs from before
 that need `install.sh` run again.
 
-Not yet: `download`, and frames from other origins in `probe`. Any program on this Mac can reach
+Not yet: frames from other origins in `probe`. Any program on this Mac can reach
 the debugging port, as it can reach BrowserBear's socket, so only sign this browser in to
 what you'd let your agents use.
 
@@ -163,8 +200,11 @@ browserbear tabs --profile Work
 browserbear claim studio.youtube.com          # one of your open tabs, and what's on it
 browserbear open https://example.com --profile Work
 browserbear click 1234 e12
+browserbear click 1234 --text "Regular email"  # or --css "a[title=Edit]" --nth 2, for what snap can't name
 browserbear type 1234 e7 "Hello" --submit
 browserbear upload 1234 e12 ~/talk.mp3         # e12 can be the "Choose files" button
+browserbear download 1234 <url> --to ./files/  # with the tab's sign-in; prints the path
+browserbear secret 1234 e9 --to ~/.config/gemini/api-key  # a key shown in the page, never printed
 browserbear read 1234                          # page text; long pages go to a file
 browserbear shot 1234                          # prints the PNG path
 browserbear handoff 1234                       # your turn: the tab comes forward in your Chrome
@@ -178,6 +218,15 @@ last used and brings it to the front. `open` and `goto` say so when a page looks
 a sign-in. Given a URL, `handoff` finds the agent tab on that page; Threadbear
 does that when you click a link an agent gave you, so you don't end up with
 two tabs of the same sign-in.
+
+A tab behind another one, or in a window you've covered, is hidden to Chrome,
+which then slows the page's timers to once a second, and to once a minute after
+five minutes. Apps that draw on timers crawl: YouTube Studio's analytics took a
+minute a page instead of 8 s. So before each command BrowserBear has an agent's
+hidden tab treat itself as in front (Chrome's focus emulation, which brings no
+window forward). Your own tabs are left hidden, since one that thinks it has
+focus could mark your messages read; a command on one says so on stderr, and
+`show` brings it forward in its window.
 
 Your own tabs stay yours. An agent can look at one (`snap`, `read`, `shot`,
 `eval`, `show`) without it getting marked, but `click`, `type`, `key`, `goto`,
@@ -198,8 +247,12 @@ on the tab has a Done button for whatever that can't see. When you've finished t
 bar goes green and says "Thanks, carrying on", then fades, and the command prints
 where the tab ended up. If a page's address won't change, or a checkout has several
 steps, the agent says what finished looks like: `--until-url '*console.cloud.google.com/*'`
-or `--until-text "Payment received"`. Exits 0 when you've finished (including if you
-drag the tab back to BrowserBear's window), 2 if you closed the tab and 124 at the
+or `--until-text "Payment received"`, or both, which then must both be true. If
+that's already true in the first few seconds, before you've had a chance to do
+anything, it stops with an error (exit 1) rather than say you've finished: the agent
+asked for the page you start on, not the one you end on. Exits 0 when you've
+finished (including if you drag the tab back to BrowserBear's window), 2 if you
+closed the tab and 124 at the
 timeout (`--timeout <seconds>`, 20 minutes by default). The wait watches the tab's
 address and a yes-or-no question to the page, without attaching a debugger just
 to monitor it.
@@ -221,6 +274,14 @@ real one), the button or label that stands for it, or a CSS selector, and it
 finds the input and sets the files there. A button whose input only appears when
 it's clicked gets clicked, with the picker caught before it opens. Pages that use
 `showOpenFilePicker` instead of an input can't be filled this way.
+
+Downloads never go to `~/Downloads`. macOS keeps agents out of that folder, so a
+file Chrome saved there was a path they couldn't open. `download` has the
+extension fetch the file with the profile's cookies (and no CORS in the way), and
+the service writes it under `~/Library/Application Support/BrowserBear/out/downloads/`.
+`--to` moves it somewhere of the agent's. In the agents' browser, and from an
+extension that hasn't reloaded since, the fetch happens inside the page instead,
+which needs the file to be on the page's own site or to allow it.
 
 When a tab stops answering, BrowserBear works out why instead of timing out
 again and again. If Chrome answers but the page doesn't, the page's own scripts
@@ -251,10 +312,21 @@ npm test
 The end-to-end test plays the extension over native messaging to the real host, which
 starts the real service, which the real CLI talks to. No Chrome needed.
 
+## Keys shown in a page
+
+`browserbear secret <tab> <ref> --to <file>` takes an API key or token a page
+shows (a field's value or an element's text, iframes included, like AI Studio's
+in the Cloud console's frame) and writes it to a file only you can read, in a
+folder only you can open if it makes one. It prints the key's length and last 4
+characters, never the key, so it stays out of the agent's transcript; `--replace`
+writes a new key over the old file. Keys in common formats (Google's `AIza…` and `AQ.…`,
+`sk-…`, GitHub's `ghp_…`, Slack's `xox…`, Stripe's and AWS's) are blanked in
+everything else BrowserBear prints: snap, read, click diffs, eval and errors.
+Screenshots still show them.
+
 ## Not yet
 
 - No approvals yet for posting, sending or buying; Threadbear will own those.
-- No `secret_to` (move a key from a page into Convex env or Keychain without it
-  passing through the agent).
+- `secret` writes only to a file: not yet into Keychain or a Convex deployment's env.
 - Installing into every profile at once (unlisted Web Store listing plus an External
   Extensions file) and a LaunchAgent for the service.
