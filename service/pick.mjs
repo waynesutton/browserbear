@@ -275,7 +275,7 @@ export function createPicker({ call, allowed, idle, log = () => {} }) {
 
   const answer = (captureId, d) => ({ captureId, state: d.state, note: d.note, capture: d.capture });
 
-  async function start(thread, { captureId, mode }, own, profile) {
+  async function start(thread, { captureId, mode, place }, own, profile) {
     if (typeof captureId !== 'string' || !/^[\w-]{8,80}$/.test(captureId)) throw new Error('A pick needs a captureId.');
     // The same pick asked for twice starts once.
     const before = done.get(captureId);
@@ -288,7 +288,7 @@ export function createPicker({ call, allowed, idle, log = () => {} }) {
     live = s;
     try {
       // The page's real window, in front: where the picking happens.
-      await call(profile, 'focus', { tabId: s.tabId }, 10_000).catch((e) => log('pick focus failed', e.message));
+      await call(profile, 'focus', { tabId: s.tabId, ...(place && s.instance === 'agent-chrome' ? { place } : {}) }, 10_000).catch((e) => log('pick focus failed', e.message));
       const { frameTree } = await cdp(s, 'Page.getFrameTree');
       const { executionContextId } = await cdp(s, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: WORLD });
       s.context = executionContextId;

@@ -363,6 +363,37 @@ async function bringForward(tab) {
   await browserCall('Page.bringToFront', {}, session);
 }
 
+// Where Threadbear asks for a page's window (beside its own), and where the
+// user last left one. A window they moved or resized since we placed it is
+// theirs to place from then on: that spot is kept, here and across restarts,
+// and used instead of what's asked for.
+const WINDOW = path.join(DIR, 'window.json');
+let keptBounds = null;
+try { keptBounds = usableBounds(JSON.parse(fs.readFileSync(WINDOW, 'utf8'))); } catch {}
+function usableBounds(b) {
+  const n = (v, min, max) => Number.isFinite(v) && v >= min && v <= max;
+  if (!b || !n(b.left, -20000, 20000) || !n(b.top, -20000, 20000) || !n(b.width, 400, 10000) || !n(b.height, 300, 10000)) return null;
+  return { left: Math.round(b.left), top: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height) };
+}
+const sameBounds = (a, b) => ['left', 'top', 'width', 'height'].every((k) => Math.abs(a[k] - b[k]) <= 2);
+async function placeWindow(tab, place) {
+  const want = usableBounds(place);
+  if (!want) return;
+  const { windowId, bounds } = await browserCall('Browser.getWindowForTarget', { targetId: tab.targetId }, undefined, 5_000);
+  // Full screen or minimised is how they want it: left alone.
+  if (bounds.windowState && bounds.windowState !== 'normal') return;
+  const now = usableBounds(bounds);
+  if (tab.placed && now && !sameBounds(now, tab.placed)) {
+    keptBounds = now;
+    fs.writeFileSync(WINDOW, JSON.stringify(now), { mode: 0o600 });
+  }
+  const to = keptBounds || want;
+  await browserCall('Browser.setWindowBounds', { windowId, bounds: to }, undefined, 5_000);
+  // What Chrome made of it (a screen's edge can clamp it), so that isn't taken for a move of theirs.
+  const after = await browserCall('Browser.getWindowForTarget', { targetId: tab.targetId }, undefined, 5_000).catch(() => null);
+  tab.placed = usableBounds(after?.bounds) || to;
+}
+
 function loaded(tab, timeoutMs = 25_000) {
   return new Promise((resolve) => {
     const start = Date.now();
@@ -500,8 +531,10 @@ const ops = {
 
   // Brings the page's real window to the front, for "Show window" in
   // Threadbear's Browser panel.
-  async focus({ tabId }) {
+  // `place`: where Threadbear would like the window ({left, top, width, height}).
+  async focus({ tabId, place }) {
     const tab = tabOf(tabId);
+    if (place) await placeWindow(tab, place).catch((e) => log('placing the window failed', e.message));
     await bringForward(tab);
     return tabInfo(tab);
   },

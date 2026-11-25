@@ -162,6 +162,11 @@ and a Show window button that brings the page's real window to the front. It doe
 stream pages or send input into them: you use the real window. It all goes through the
 service's private Unix socket, and only the thread a page belongs to gets its still.
 
+`panelShow` and `panelPick` take an optional `place` (`{left, top, width, height}`, screen
+points): where Threadbear would like a page's window in the agents' browser, beside its own.
+A window you've moved or resized since is left where you put it, and that spot
+(`agent/window.json`) is used for later ones. Windows in your own Chrome are never moved.
+
 Stills of pages in the agents' browser are at most 3 s old while the panel asks. A page
 in one of your Chrome profiles is captured through the extension's debugger, which keeps
 Chrome's "started debugging" bar up, so its still is refreshed every 20 s at most, and

@@ -105,9 +105,10 @@ export function createPanel({ home, profiles, call, mark, beforeStill = async ()
   const picker = createPicker({ call, allowed: pickAllowed, idle: pickIdle, log });
 
   // Show window: the page's real window comes to the front.
-  async function show(thread, { tab, profile: instance }) {
+  async function show(thread, { tab, profile: instance, place }) {
     const { own, profile } = ownTab(thread, tab, instance);
-    await call(profile, 'focus', { tabId: own.tabId }, 10_000);
+    // Only the agents' browser's windows are placed: the user's own Chrome is theirs.
+    await call(profile, 'focus', { tabId: own.tabId, ...(place && own.instance === AGENT ? { place } : {}) }, 10_000);
     return {};
   }
 
