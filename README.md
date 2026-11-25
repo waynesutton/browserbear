@@ -100,6 +100,19 @@ the installed app as it ships and never bundles or re-signs it. Unlike Google Ch
 it still takes `--load-extension`. It updates itself. 1Password's app doesn't connect to
 it; `browserbear fill` signs in from 1Password without that.
 
+You don't need Helium or the extension for this. With only Google Chrome installed, it's
+Chrome with a folder of its own (`agent/chrome-profile`), apart from your profiles:
+
+```sh
+browserbear status                                  # starts the service if it's down
+browserbear agent-only on                           # refuse your own profiles
+browserbear open https://example.com --profile agent
+```
+
+`install.sh` also writes `browserbear-service`, which starts the service and returns.
+Threadbear runs it when its Browser panel finds the service down. Installs from before
+that need `install.sh` run again.
+
 Not yet: `download`, and frames from other origins in `probe`. Any program on this Mac can reach
 the debugging port, as it can reach BrowserBear's socket, so only sign this browser in to
 what you'd let your agents use.

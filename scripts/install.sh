@@ -32,6 +32,14 @@ exec "$node" "$root/host/browserbear-host.mjs" "\$@"
 EOF
 chmod 755 "$home/browserbear-host"
 
+# Starts the service and returns. Threadbear runs this when the service is down,
+# as with no extension connected nothing else does. GUI apps have a bare PATH too.
+cat > "$home/browserbear-service" <<EOF
+#!/bin/sh
+nohup "$node" "$root/service/service.mjs" </dev/null >/dev/null 2>&1 &
+EOF
+chmod 755 "$home/browserbear-service"
+
 cat > "$hosts/dev.browserbear.host.json" <<EOF
 {
   "name": "dev.browserbear.host",
