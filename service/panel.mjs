@@ -7,6 +7,7 @@
 // page belongs to can see its still or bring it forward.
 import fs from 'node:fs';
 import path from 'node:path';
+import { createPicker } from './pick.mjs';
 
 const AGENT = 'agent-chrome';
 // How old a still can be before the panel's next ask takes a new one. The
@@ -15,7 +16,7 @@ const AGENT = 'agent-chrome';
 // bar up, so those are taken far less often, and never once he has the tab.
 const FRESH_MS = { agent: 3_000, chrome: 20_000 };
 
-export function createPanel({ home, profiles, call, mark }) {
+export function createPanel({ home, profiles, call, mark, pickAllowed = async () => {}, pickIdle = async () => {}, log }) {
   const file = path.join(home, 'panel-tabs.json');
   let saved = [];
   try { saved = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
@@ -98,6 +99,10 @@ export function createPanel({ home, profiles, call, mark }) {
     return taking;
   }
 
+  // Add from page (pick.mjs): the user picks something in the page's real
+  // window for the thread the page belongs to.
+  const picker = createPicker({ call, allowed: pickAllowed, idle: pickIdle, log });
+
   // Show window: the page's real window comes to the front.
   async function show(thread, { tab, profile: instance }) {
     const { own, profile } = ownTab(thread, tab, instance);
@@ -110,15 +115,25 @@ export function createPanel({ home, profiles, call, mark }) {
       const t = tabs.get(key(instance, tabId));
       if (t) { t.handoffs++; t.handoffAt = Date.now(); persist(); }
     },
-    forget(tabId, instance) { tabs.delete(key(instance, tabId)); stills.delete(key(instance, tabId)); persist(); },
+    forget(tabId, instance) { tabs.delete(key(instance, tabId)); stills.delete(key(instance, tabId)); picker.closed(tabId, instance); persist(); },
+    // A pick is under way in this tab: agents wait, up to `ms`, then are refused.
+    picking: (tabId, instance) => picker.blocks(tabId, instance),
+    pickClear: (tabId, instance, ms) => picker.clear(tabId, instance, ms),
     dispatch(conn, msg) {
       const args = msg.args || {};
       if (msg.cmd === 'panelStill') return still(msg.thread, args);
       if (msg.cmd === 'panelShow') return show(msg.thread, args);
+      if (msg.cmd === 'panelPick') {
+        const { own, profile } = ownTab(msg.thread, args.tab, args.profile);
+        return picker.start(msg.thread, args, own, profile);
+      }
+      if (msg.cmd === 'panelPickLook') return picker.look(msg.thread, args);
+      if (msg.cmd === 'panelPickCancel') return picker.cancel(msg.thread, args);
       throw new Error('This Browser panel is from an older Threadbear: update it to see this thread\'s pages.');
     },
     disconnected(instance) {
       for (const own of tabs.values()) if (own.instance === instance) stills.delete(key(instance, own.tabId));
+      picker.disconnected(instance);
     },
   };
 }

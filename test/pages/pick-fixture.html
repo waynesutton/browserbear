@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Pick Fixture Page</title>
+  <style>
+    body { margin: 0; font: 14px/1.4 -apple-system, sans-serif; padding: 24px; height: 2200px; background: #fff; color: #111; }
+    .card { width: 320px; padding: 16px; border: 2px solid #222; border-radius: 8px; background: #f4f7fb; margin-bottom: 16px; }
+    .btn { display: inline-block; padding: 8px 14px; background: #1c64f2; color: #fff; border: 0; border-radius: 6px; cursor: pointer; }
+    .link { display: inline-block; padding: 6px 10px; color: #0a58ca; text-decoration: underline; }
+    .scroller { width: 300px; height: 140px; overflow: auto; border: 2px solid #555; padding: 12px; margin-bottom: 16px; }
+    .spacer { height: 260px; }
+    .nested-target { padding: 10px; background: #e8f5e9; border: 1px solid #2e7d32; }
+    .hidden-box { display: none; }
+    iframe { width: 280px; height: 100px; border: 2px solid #888; display: block; margin-bottom: 16px; }
+    closed-widget { display: block; width: 240px; height: 64px; margin-bottom: 16px; }
+    .region-swatch { width: 160px; height: 90px; background: #ff3b30; margin-bottom: 16px; }
+    .bottom-target { position: absolute; top: 1400px; left: 24px; width: 200px; height: 60px; background: #ffd60a; padding: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card" data-testid="hero-card">
+    <h1 id="heading">Sample fixture</h1>
+    <p id="quote-para">Selectable quote text for Threadbear review.</p>
+    <button id="click-btn" class="btn" type="button">Launch build</button>
+    <a id="nav-link" class="link" href="#navigated">Go to settings</a>
+    <form id="sample-form" action="#submitted">
+      <label for="pw">Account password</label>
+      <input id="pw" name="password" type="password" value="TOP_SECRET_PASSWORD_999" placeholder="Password">
+      <input id="hidden-input" type="hidden" value="HIDDEN_FIELD_SECRET_888">
+      <span class="hidden-box">DISPLAY_NONE_SECRET_777</span>
+      <span hidden>ATTR_HIDDEN_SECRET_666</span>
+      <span aria-hidden="true">ARIA_HIDDEN_SECRET_555</span>
+      <div id="editable-secret" contenteditable="true">EDITABLE_SECRET_444</div>
+      <button id="submit-btn" type="submit">Save form</button>
+    </form>
+  </div>
+
+  <div id="nested-scroller" class="scroller">
+    <div class="spacer">Scroll down inside container</div>
+    <div id="nested-outer" class="nested-target">
+      <span id="nested-inner" data-testid="deep-chip">Deep nested label</span>
+    </div>
+    <div class="spacer">End of container</div>
+  </div>
+
+  <div id="region-swatch" class="region-swatch"></div>
+
+  <closed-widget id="closed-host"></closed-widget>
+
+  <iframe id="same-origin-frame" src="/same-origin-frame.html"></iframe>
+  <iframe id="cross-origin-frame"></iframe>
+
+  <div id="bottom-target" class="bottom-target">Far down target</div>
+
+  <script>
+    window.__clicks = 0;
+    window.__submits = 0;
+    document.getElementById('click-btn').addEventListener('click', () => { window.__clicks += 1; });
+    document.getElementById('sample-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      window.__submits += 1;
+    });
+
+    class ClosedWidget extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: 'closed' });
+        root.innerHTML = '<div style="padding:12px;background:#ede7f6;border:1px solid #5e35b1;"><button>Closed inner button</button></div>';
+      }
+    }
+    customElements.define('closed-widget', ClosedWidget);
+
+    const cross = new URLSearchParams(location.search).get('cross');
+    if (cross) document.getElementById('cross-origin-frame').src = cross;
+  </script>
+</body>
+</html>

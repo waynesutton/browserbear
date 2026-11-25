@@ -292,8 +292,8 @@ async function ownerOf(tabId) {
 // old to say. On 5 Nov an agent grepped `tabs` for the page it had just opened,
 // got Mike's own tab on the same page (he was replying to his launch post in
 // it), and closed it. The extension already knew which was which.
-async function whose(tabId) {
-  const p = await ownerOf(tabId);
+async function whose(tabId, p = null) {
+  p ||= await ownerOf(tabId);
   const tabs = await call(p, 'tabs');
   const t = tabs.find((x) => x.tabId === tabId);
   if (!t) throw Object.assign(new Error(closedMessage(tabId)), { closed: true });
@@ -365,7 +365,31 @@ const marks = createMarks({
   log,
 });
 
-const panel = createPanel({ home: HOME, profiles: () => [...profiles.values()], call, mark: tabId => marks.get(tabId) });
+// Agent commands running in each tab right now, so a pick doesn't start
+// under one (Add from page, pick.mjs).
+const atWork = new Map(); // tabId -> how many
+const working = (tabId, by) => {
+  const n = (atWork.get(tabId) || 0) + by;
+  n > 0 ? atWork.set(tabId, n) : atWork.delete(tabId);
+};
+const PICK_WAIT_MS = Number(process.env.BROWSERBEAR_PICK_WAIT_MS) || 10_000;
+
+const panel = createPanel({
+  home: HOME, profiles: () => [...profiles.values()], call, mark: tabId => marks.get(tabId), log,
+  // A pick puts a picker in the page, so it keeps to pages agents may work
+  // in: one an agent opened (handed over or not) or one the user lent with
+  // claim. The user's other tabs stay read-only, and a pick never claims one.
+  async pickAllowed(own, profile) {
+    if (profile.instance === AGENT_INSTANCE) return;
+    const { who } = await whose(own.tabId, profile);
+    if (who === 'user') throw new Error("This tab is one of your own that agents haven't been lent, so BrowserBear won't put a picker in it. Ask the agent to open the page itself, or lend it this tab (browserbear claim), then try again.");
+  },
+  // An agent in the middle of a click or a read finishes first.
+  async pickIdle(tabId) {
+    for (let i = 0; i < 30 && atWork.has(tabId); i++) await sleep(100);
+    if (atWork.has(tabId)) throw new Error('An agent is working in this page right now. Try again when it pauses, or press Stop in its thread first.');
+  },
+});
 
 // What the pill in an agent's tab says it's doing, per command.
 const USES = {
@@ -2246,9 +2270,10 @@ async function keepToAgentChrome(cmd, args) {
 async function onClientMessage(conn, msg) {
   const fn = commands[msg.cmd];
   let using = null; // the tab this command works in, for its marks
+  let worked = null; // the tab it's counted as working in, for a pick to wait on
   busy++;
   try {
-    if (['panelStill', 'panelShow', 'panelAttach', 'panelCdp', 'panelWindow', 'panelResume', 'panelShowChrome'].includes(msg.cmd)) {
+    if (['panelStill', 'panelShow', 'panelPick', 'panelPickLook', 'panelPickCancel', 'panelAttach', 'panelCdp', 'panelWindow', 'panelResume', 'panelShowChrome'].includes(msg.cmd)) {
       conn.write(line({ id: msg.id, ok: true, result: await panel.dispatch(conn, msg) }));
       return;
     }
@@ -2268,6 +2293,12 @@ async function onClientMessage(conn, msg) {
       // change a page still go through on an extension too old to say whose a
       // tab is (before 0.3.5), as they always have.
       if (msg.cmd === 'close' && owner.who !== 'agent' && !args.userTab) throw refuseUserTab('close', args.tab, owner);
+      // The user is picking something in this tab for a thread (Add from
+      // page): it's their turn there, so the agent waits a little, then is
+      // told, rather than clicking or reading under their pointer.
+      if (panel.picking(args.tab, owner.p.instance) && !(await panel.pickClear(args.tab, owner.p.instance, PICK_WAIT_MS))) {
+        throw new Error(`the user is picking something in tab ${args.tab} to add to a thread, so BrowserBear won't ${msg.cmd} ${msg.cmd === 'close' ? 'it' : 'in it'} until they've finished. It takes them a few seconds: try again shortly`);
+      }
       if (ACTS.has(msg.cmd) && owner.who === 'user') {
         if (!args.userTab) throw refuseUserTab(msg.cmd, args.tab, owner);
         claimed.add(args.tab);
@@ -2282,11 +2313,13 @@ async function onClientMessage(conn, msg) {
         marks.begin(using, msg.thread, USES[msg.cmd](args));
       }
     }
+    if (typeof args.tab === 'number' && (USES[msg.cmd] || msg.cmd === 'close')) working((worked = args.tab), 1);
     conn.write(line({ id: msg.id, ok: true, result: await fn(args) }));
   } catch (e) {
     conn.write(line({ id: msg.id, ok: false, error: e.message }));
   } finally {
     busy--;
+    if (worked !== null) working(worked, -1);
     if (using !== null) marks.end(using);
   }
 }
