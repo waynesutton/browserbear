@@ -22,6 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { HOME, SOCKET, line, lineReader } from '../service/wire.mjs';
+import { stayBehind } from './stay-behind.mjs';
 
 export const DIR = path.join(HOME, 'agent');
 const STATE = path.join(DIR, 'tabs.json');
@@ -299,6 +300,11 @@ const tabInfo = (t) => ({
 });
 
 let chromePid = null;
+// Hands the front back when a page's own window (a popup, a new tab) brings
+// the browser forward over what the user is typing in (stay-behind.mjs).
+const behind = stayBehind({ browserPid: () => chromePid, log });
+// Windows this host is opening itself just now: those aren't a page's doing.
+let opening = 0;
 let writing = null;
 function writeState() {
   writing ||= setTimeout(() => {
@@ -361,6 +367,7 @@ async function bringForward(tab) {
   await browserCall('Page.bringToFront', {}, session);
   await sleep(300);
   await browserCall('Page.bringToFront', {}, session);
+  behind.shown();
 }
 
 // Where Threadbear asks for a page's window (beside its own), and where the
@@ -423,8 +430,10 @@ async function goTo(tab, url, enableTimeoutMs) {
 function onEvent(m) {
   const { method, params, sessionId } = m;
   if (method === 'Target.targetCreated' || method === 'Target.targetInfoChanged') {
+    const fresh = method === 'Target.targetCreated' && isTab(params.targetInfo) && !byTarget.has(params.targetInfo.targetId);
     track(params.targetInfo);
     writeState();
+    if (fresh && !opening) void behind.pageOpenedWindow();
     return;
   }
   if (method === 'Target.targetDestroyed') {
@@ -484,6 +493,8 @@ const PROBE = (text) => `(() => {
   return { signInForm, text: want ? tidy(document.body?.innerText || '').includes(tidy(want)) : false };
 })()`;
 
+const STARTS_INPUT = /^Input\.dispatch|^Runtime\.(evaluate|callFunctionOn)$/;
+
 const ops = {
   async tabs() {
     const { targetInfos } = await browserCall('Target.getTargets');
@@ -501,7 +512,13 @@ const ops = {
     if (await updatedUnderneath()) await restartBrowser();
     let tab;
     for (let attempt = 0; ; attempt++) {
-      const { targetId } = await browserCall('Target.createTarget', { url: 'about:blank', newWindow: true, background: true, width: WIDTH, height: HEIGHT });
+      opening += 1;
+      let targetId;
+      try {
+        ({ targetId } = await browserCall('Target.createTarget', { url: 'about:blank', newWindow: true, background: true, width: WIDTH, height: HEIGHT }));
+      } finally {
+        opening -= 1;
+      }
       const { targetInfos } = await browserCall('Target.getTargets');
       tab = track(targetInfos.find((t) => t.targetId === targetId));
       own(tab, thread);
@@ -583,6 +600,10 @@ const ops = {
     const tab = tabOf(tabId);
     tab.activeAt = Date.now();
     if (sessionId && frameSessions.get(sessionId)?.tabTarget !== tab.targetId) throw new Error(`No session with given id: ${sessionId}`);
+    // What can make a page open a window: who's in front is noted first, to
+    // hand the front back if it does. Not a key or button coming back up,
+    // which is after the window opened.
+    if (STARTS_INPUT.test(method) && !/Released$|^keyUp$/.test(params?.type || '')) await behind.note();
     // The service can ask to wait longer (download's fetch), never shorter.
     return browserCall(method, params || {}, sessionId || (await sessionFor(tab)), Math.max(30_000, Number(timeoutMs) || 0));
   },
@@ -697,7 +718,7 @@ await connectChrome().catch((e) => {
   log('failed to start:', e.message);
   process.exit(1);
 });
-// For Threadbear, to hand the focus back when a page's popup takes it.
+// For stay-behind.mjs, to tell the agents' browser from the user's own.
 chromePid = await browserPid();
 const { targetInfos } = await browserCall('Target.getTargets');
 targetInfos.forEach(track);
