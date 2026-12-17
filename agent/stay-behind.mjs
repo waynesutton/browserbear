@@ -5,8 +5,9 @@
 // in a new tab) makes the whole browser the front app, and the user's keys and
 // clicks then go to it instead of what they were typing in (11 Dec 2026, with
 // Google Chrome as the agents' browser: it stayed in front until they clicked
-// away). So the front app is noted just before an agent's input, and when a
-// page opens a window soon after and the browser has come forward, the front
+// away). A page's alert or confirm does the same (17 Dec 2026: 48 seconds in
+// front, until they were switched back). So the front app is noted just before an agent's input, and when a
+// page opens either soon after and the browser has come forward, the front
 // goes back to that app.
 //
 // Someone already working in the agents' browser (a sign-in handed to them)
@@ -68,8 +69,8 @@ export function stayBehind({ browserPid, front = frontPid, bringForward = activa
       seen = { pid: browserPid(), at: now() };
     },
 
-    // A page opened a window by itself. Resolves true if the front was handed back.
-    async pageOpenedWindow() {
+    // A page opened a window or a dialog by itself. Resolves true if the front was handed back.
+    async cameForward() {
       const was = seen;
       const browser = browserPid();
       if (!was || !browser || was.pid === browser || now() - was.at > RECENT_MS) return false;
@@ -83,7 +84,7 @@ export function stayBehind({ browserPid, front = frontPid, bringForward = activa
           if ((await front().catch(() => null)) !== browser) continue;
           await bringForward(was.pid);
           handedBack = true;
-          log('a page opened a window and the browser came forward: handed the front back to pid', was.pid);
+          log('a page opened a window or a dialog and the browser came forward: handed the front back to pid', was.pid);
         }
       } catch (e) {
         log('handing the front back failed:', e.message);

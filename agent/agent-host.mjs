@@ -22,6 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { HOME, SOCKET, line, lineReader } from '../service/wire.mjs';
+import { launchHidden } from './launch-hidden.mjs';
 import { stayBehind } from './stay-behind.mjs';
 
 export const DIR = path.join(HOME, 'agent');
@@ -172,8 +173,11 @@ async function ensureChrome() {
     url = null;
   }
   log('starting', APP);
-  // -g: don't bring it to the front. -n: a copy of its own, beside any Mike runs.
-  spawn('open', ['-g', '-n', '-a', APP, '--args', ...CHROME_FLAGS], { stdio: 'ignore' });
+  await launchHidden(APP, CHROME_FLAGS).catch((e) => {
+    log("couldn't start it out of Cmd-Tab and the Dock, so it will show there:", e.message);
+    // -g: don't bring it to the front. -n: a copy of its own, beside any Mike runs.
+    spawn('open', ['-g', '-n', '-a', APP, '--args', ...CHROME_FLAGS], { stdio: 'ignore' });
+  });
   for (let i = 0; i < 100 && !url; i++) {
     await sleep(200);
     url = await browserWsUrl();
@@ -300,8 +304,8 @@ const tabInfo = (t) => ({
 });
 
 let chromePid = null;
-// Hands the front back when a page's own window (a popup, a new tab) brings
-// the browser forward over what the user is typing in (stay-behind.mjs).
+// Hands the front back when a page's own window (a popup, a new tab) or its
+// dialog (an alert) brings the browser forward over what the user is typing in (stay-behind.mjs).
 const behind = stayBehind({ browserPid: () => chromePid, log });
 // Windows this host is opening itself just now: those aren't a page's doing.
 let opening = 0;
@@ -433,7 +437,7 @@ function onEvent(m) {
     const fresh = method === 'Target.targetCreated' && isTab(params.targetInfo) && !byTarget.has(params.targetInfo.targetId);
     track(params.targetInfo);
     writeState();
-    if (fresh && !opening) void behind.pageOpenedWindow();
+    if (fresh && !opening) void behind.cameForward();
     return;
   }
   if (method === 'Target.targetDestroyed') {
@@ -478,7 +482,11 @@ function onEvent(m) {
     tab.status = 'complete';
     writeState();
   }
-  if (method === 'Page.javascriptDialogOpening') post({ type: 'event', event: 'dialog', tabId: tab.tabId, params });
+  if (method === 'Page.javascriptDialogOpening') {
+    post({ type: 'event', event: 'dialog', tabId: tab.tabId, params });
+    // An alert or a confirm brings the browser forward as a new window does.
+    void behind.cameForward();
+  }
   if (method === 'Page.javascriptDialogClosed') post({ type: 'event', event: 'dialogClosed', tabId: tab.tabId });
 }
 

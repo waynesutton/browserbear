@@ -23,7 +23,7 @@ test("a popup that brings the browser forward gives the front back to the user's
   const { s, behind } = setup({ front: SLACK });
   await behind.note();
   s.front = BROWSER; // the page's click opened a window
-  assert.equal(await behind.pageOpenedWindow(), true);
+  assert.equal(await behind.cameForward(), true);
   assert.deepEqual(s.activated, [SLACK]);
 });
 
@@ -33,21 +33,21 @@ test('a popup that comes forward again as it loads is handed back again', async 
   s.front = BROWSER;
   let again = true;
   s.afterSleep = () => { if (s.activated.length === 1 && again) { again = false; s.front = BROWSER; } };
-  await behind.pageOpenedWindow();
+  await behind.cameForward();
   assert.deepEqual(s.activated, [SLACK, SLACK]);
 });
 
 test('a window that opens behind is left alone', async () => {
   const { s, behind } = setup({ front: SLACK });
   await behind.note();
-  assert.equal(await behind.pageOpenedWindow(), false);
+  assert.equal(await behind.cameForward(), false);
   assert.deepEqual(s.activated, []);
 });
 
 test("someone working in the agents' browser keeps the popup they opened", async () => {
   const { s, behind } = setup({ front: BROWSER });
   await behind.note();
-  assert.equal(await behind.pageOpenedWindow(), false);
+  assert.equal(await behind.cameForward(), false);
   assert.deepEqual(s.activated, []);
 });
 
@@ -56,7 +56,7 @@ test('a window shown on purpose stays in front when its page opens another', asy
   await behind.note();
   behind.shown();
   s.front = BROWSER;
-  assert.equal(await behind.pageOpenedWindow(), false);
+  assert.equal(await behind.cameForward(), false);
   assert.deepEqual(s.activated, []);
 });
 
@@ -64,17 +64,17 @@ test('Show window pressed while a popup is being handed back wins', async () => 
   const { s, behind } = setup({ front: SLACK });
   await behind.note();
   s.afterSleep = () => { behind.shown(); s.front = BROWSER; };
-  assert.equal(await behind.pageOpenedWindow(), false);
+  assert.equal(await behind.cameForward(), false);
   assert.deepEqual(s.activated, []);
 });
 
 test("with no agent input lately, a window opening isn't the agent's doing", async () => {
   const { s, behind } = setup({ front: SLACK });
-  assert.equal(await behind.pageOpenedWindow(), false, 'never noted');
+  assert.equal(await behind.cameForward(), false, 'never noted');
   await behind.note();
   s.clock += 60_000;
   s.front = BROWSER;
-  assert.equal(await behind.pageOpenedWindow(), false, 'noted long ago');
+  assert.equal(await behind.cameForward(), false, 'noted long ago');
   assert.deepEqual(s.activated, []);
 });
 
@@ -83,11 +83,11 @@ test("the browser in front while it's being handed back isn't taken for the user
   await behind.note();
   s.front = BROWSER;
   s.clock += 2_000; // the note has gone stale
-  const handing = behind.pageOpenedWindow();
+  const handing = behind.cameForward();
   await behind.note(); // the click's next call arrives mid hand-back
   await handing;
   s.front = BROWSER; // a second popup straight after
-  assert.equal(await behind.pageOpenedWindow(), true);
+  assert.equal(await behind.cameForward(), true);
   assert.deepEqual(s.activated, [SLACK, SLACK]);
 });
 

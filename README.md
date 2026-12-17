@@ -124,9 +124,11 @@ It stands in for the extension, so every command above works there.
 
 Each page gets a real window of its own, opened behind your windows without taking the
 focus. Agents keep working in it while it's covered. A page that opens a window of its
-own (a sign-in popup, a link in a new tab) would bring the whole browser forward over
+own (a sign-in popup, a link in a new tab) or an alert would bring the whole browser forward over
 what you're typing in, so on a Mac the front goes straight back to the app you were in
-(it looks with `lsappinfo`, and brings that app back through AppKit). `handoff` brings the page's window
+(it looks with `lsappinfo`, and brings that app back through AppKit). The agents' browser is also started out of
+Cmd-Tab and the Dock, so switching to Google Chrome always means your own; to get back to
+one of its windows, use Show window in Threadbear. `handoff` brings the page's window
 to the front for you, with any of the browser's own sheets (a passkey, a permission).
 You sign in once per account, there, and those sign-ins stay in that folder.
 Threadbear's Browser panel lists a thread's pages with a still of each, and its Show
