@@ -16,7 +16,7 @@ const AGENT = 'agent-chrome';
 // bar up, so those are taken far less often, and never once he has the tab.
 const FRESH_MS = { agent: 3_000, chrome: 20_000 };
 
-export function createPanel({ home, profiles, call, mark, beforeStill = async () => {}, pickAllowed = async () => {}, pickIdle = async () => {}, log }) {
+export function createPanel({ home, profiles, call, mark, handed = () => false, beforeStill = async () => {}, pickAllowed = async () => {}, pickIdle = async () => {}, log }) {
   const file = path.join(home, 'panel-tabs.json');
   let saved = [];
   try { saved = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
@@ -69,8 +69,13 @@ export function createPanel({ home, profiles, call, mark, beforeStill = async ()
   }
 
   async function takeStill(own, profile, width) {
-    await beforeStill(own.tabId).catch(() => {});
+    // The agents' browser takes its stills without a debugger bar, and its
+    // panel is where the user clicks Done, so it keeps them when handed over.
     if (profile.instance === AGENT) return call(profile, 'still', { tabId: own.tabId, width }, 10_000);
+    // false: a tab in the user's own Chrome window now (handed to them, still or
+    // after a handoff --wait finished, or dragged there), so no debugger on it,
+    // nor when looking that up fails.
+    if ((await beforeStill(own.tabId).catch(() => false)) === false) throw new Error("the user's tab");
     const metrics = await call(profile, 'cdp', { tabId: own.tabId, method: 'Page.getLayoutMetrics', params: {} }, 5_000);
     const view = metrics.cssVisualViewport || metrics.visualViewport;
     const scale = Math.min(1, width / view.clientWidth);
@@ -87,7 +92,9 @@ export function createPanel({ home, profiles, call, mark, beforeStill = async ()
     if (have?.then) return have;
     const agent = own.instance === AGENT;
     // Mike's own tab, handed to him: no debugger on it while he signs in.
-    if (!agent && own.handoffs > 0 && mark(own.tabId)?.state === 'yours') return have || { data: null, at: null };
+    // The handoff on disk as well as the mark, which a restarted service
+    // hasn't got until a --wait looks again (or at all, with no --wait).
+    if (!agent && (handed(own.tabId) || (own.handoffs > 0 && mark(own.tabId)?.state === 'yours'))) return have || { data: null, at: null };
     if (have && Date.now() - have.at < (agent ? FRESH_MS.agent : FRESH_MS.chrome)) return have;
     const size = Math.max(160, Math.min(800, Number(width) || 480));
     const taking = takeStill(own, profile, size).then(

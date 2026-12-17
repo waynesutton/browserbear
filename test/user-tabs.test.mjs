@@ -5,7 +5,10 @@
 // easy; changing or closing one needs the user to have asked.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startBear } from './harness.mjs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { startBear, root } from './harness.mjs';
+import { encodeNative, nativeReader } from '../service/wire.mjs';
 
 test("close, goto and the like refuse the user's own tabs; looking doesn't mark them", async (t) => {
   const closed = [];
@@ -131,4 +134,99 @@ test("a tab an agent opened that has left BrowserBear's window says so when refu
   await fails(browserbear('close', '20'), /was opened by an agent.*won't close it.*browserbear close 20 --user-tab/s);
   assert.doesNotMatch(await browserbear('claim', '20').catch((e) => e.stderr), /won't/);
   await browserbear('cdp', '20', 'Page.reload');
+});
+
+// The refusals say `browserbear claim <id>`, but an id also matched any tab
+// whose address or title had those digits in it (an issue number, an order),
+// and the answer was "several tabs match; pick one by id", every time.
+test('claim by id takes that tab even when another tab mentions the number', async (t) => {
+  const { browserbear } = await startBear(t, ({ op }) => {
+    if (op === 'tabs') {
+      return [
+        { tabId: 6, url: 'https://news.example/', title: 'News', active: true, agent: false, bear: false },
+        { tabId: 7, url: 'https://github.com/mike/repo/issues/6', title: 'Issue 6', active: false, agent: false, bear: false },
+      ];
+    }
+    if (op === 'cdp') return { nodes: [{ nodeId: '1', role: { value: 'RootWebArea' } }] };
+    return true;
+  });
+  assert.doesNotMatch(await browserbear('claim', '6'), /several tabs match/);
+  await browserbear('cdp', '6', 'Page.reload');
+  // Text still finds every tab it's in, spaces round it or not.
+  assert.doesNotMatch(await browserbear('claim', ' news '), /several tabs match/);
+  // Nothing to match isn't every tab.
+  await assert.rejects(browserbear('claim', ' '), (e) => (assert.match(e.stderr, /claim needs/), true));
+});
+
+test('claim by an id two profiles share asks for the profile', async (t) => {
+  const { browserbear, env } = await startBear(t, ({ op }) => {
+    if (op === 'tabs') return [
+      { tabId: 6, url: 'https://news.example/', title: 'News', active: true, agent: false, bear: false },
+      { tabId: 7, url: 'https://github.com/mike/repo/issues/6', title: 'Issue 6', active: false, agent: false, bear: false },
+    ];
+    return true;
+  });
+  const twoOps = [];
+  const other = addHost(t, env, { type: 'hello', instance: 'second', email: 'two@example.com', name: 'Two', version: 'test' }, ({ op }) => {
+    if (op === 'tabs') return [{ tabId: 6, url: 'https://mail.example/', title: 'Mail', active: true, agent: false, bear: false }];
+    twoOps.push(op);
+    return true;
+  });
+  for (let i = 0; i < 100 && !JSON.parse(await browserbear('status')).profiles.some((p) => /Two/.test(p)); i++) await new Promise((r) => setTimeout(r, 20));
+  const out = await browserbear('claim', '6');
+  assert.match(out, /several tabs match; pick one by id and --profile/);
+  assert.doesNotMatch(out, /Issue 6/);
+  // By its words, the one News tab: the page looked at is that one, not
+  // the other profile's tab with the same id (Gemini's review).
+  await browserbear('claim', 'news').catch(() => {});
+  assert.deepEqual(twoOps, []);
+  void other;
+});
+
+// Another profile's host into the same service, as in tab-gone.test.mjs.
+function addHost(t, env, hello, onOp) {
+  const host = spawn(process.execPath, [path.join(root, 'host', 'browserbear-host.mjs'), 'chrome-extension://y/'], { env });
+  host.stdout.on('data', nativeReader(async (msg) => {
+    if (msg.type) return;
+    try {
+      host.stdin.write(encodeNative({ id: msg.id, ok: true, result: await onOp(msg) }));
+    } catch (e) {
+      host.stdin.write(encodeNative({ id: msg.id, ok: false, error: e.message }));
+    }
+  }));
+  host.stdin.write(encodeNative({ type: 'hello', ...hello }));
+  t.after(() => host.kill());
+  return host;
+}
+
+// A tab handed over that stays in BrowserBear's window (a popup, or a profile
+// with no other window) is only the user's by the service's own record. A
+// plain `tabs` while its profile was away forgot that, and it was closable.
+test("a handoff in a profile that's away isn't forgotten by tabs", async (t) => {
+  const closed = [];
+  const bear = await startBear(t, ({ op }) => (op === 'tabs' ? [] : true));
+  const tab = { tabId: 30, url: 'https://accounts.example/', title: 'Sign in', active: true, agent: true, bear: true };
+  const onOp = ({ op, args }) => {
+    if (op === 'tabs') return [tab];
+    if (op === 'handoff') return tab;
+    if (op === 'close') return closed.push(args.tabId), true;
+    return true;
+  };
+  const hello = { instance: 'inst-2', email: 'you@example.com', version: 'test' };
+  const connected = async (want) => {
+    for (let i = 0; i < 50 && (await bear.browserbear('status')).includes('you@example.com') !== want; i++) await new Promise((r) => setTimeout(r, 100));
+  };
+  const first = addHost(t, bear.env, hello, onOp);
+  await connected(true);
+  assert.match(await bear.browserbear('handoff', '30'), /tab 30 is in front of the user/);
+
+  first.kill();
+  await connected(false);
+  await bear.browserbear('tabs');
+  addHost(t, bear.env, hello, onOp);
+  await connected(true);
+
+  assert.match(await bear.browserbear('tabs'), /\n {2}30\* .*\(handed to the user\)/);
+  await assert.rejects(bear.browserbear('close', '30'), (e) => (assert.match(e.stderr, /tab 30 is one an agent handed to the user/), true));
+  assert.deepEqual(closed, []);
 });

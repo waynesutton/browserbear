@@ -10,6 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { HOME, SOCKET, line, lineReader } from './service/wire.mjs';
 import { createHandoffWatch } from './service/handoff-wait.mjs';
+import { parse, argsFor, flagError } from './service/cli-args.mjs';
 
 const USAGE = `browserbear: let agents use your real Chrome profiles
 
@@ -31,7 +32,7 @@ const USAGE = `browserbear: let agents use your real Chrome profiles
                                                 listing them, unless --nth picks one. Prints the ref it got.
                                                 --reveal <text>: click what has that text first, for options a
                                                 card or menu only shows once it's clicked (skipped if they show)
-                                                --script: no hovering; a hidden match (a collapsed side menu's
+                                                --script: no pointer; a hidden match (a collapsed side menu's
                                                 link) is clicked by script where it is, without showing it
   browserbear hover <tab> <ref> | --text <text> | --css <selector> [--nth n]
                                                 put the pointer over it, for menus and buttons that show on hover
@@ -56,11 +57,13 @@ const USAGE = `browserbear: let agents use your real Chrome profiles
                                                 never ~/Downloads, which macOS keeps agents out of. --to moves it
                                                 somewhere of yours. Prints the path, size and type: a sign-in
                                                 page saved as text/html means the link needed more than the cookies
-  browserbear secret <tab> <ref> | --css <selector> | --text <text> --to <file> [--replace]
+  browserbear secret <tab> <ref> | --css <selector> | --text <text> [--nth n] --to <file> [--replace]
                                                 writes a key or token shown in the page (a field's value or an
                                                 element's text, in iframes too) to a file only you can read
                                                 (made in a 700 folder if it's new), and prints only its length
-                                                and last 4 characters, so it never goes through your output.
+                                                (and last 4 characters, for one of 16 or more), so it never goes
+                                                through your output.
+                                                A scheme word in front (FlyV1 fm2_…, Bearer …) is kept with it.
                                                 --replace writes over a key file that's there. Keys in common
                                                 formats (AIza…, AQ.…, sk-…, ghp_…) are blanked in everything else
                                                 BrowserBear prints
@@ -80,19 +83,22 @@ const USAGE = `browserbear: let agents use your real Chrome profiles
                                                 that isn't a sign-in, or they clicked Done in the panel or tab, or
                                                 moved it back to BrowserBear's window. For a page whose address
                                                 won't change, or a checkout with several steps, say what finished
-                                                looks like: --until-url (* is a wildcard), --until-text, or both,
-                                                which then must both be true (that address with that text on it).
+                                                looks like: --until-url, --until-text, or both, which then must
+                                                both be true (that address with that text on it). --until-url is
+                                                any part of the address; with a * in it, it's the whole address
+                                                (https:// optional), * matching anything.
                                                 Match the page they end on, not the one they start on: if it's
                                                 already true in the first few seconds, it stops with an error.
                                                 Exits 0 when finished, 1 if --until was already true at the start,
                                                 2 if they closed the tab, 124 at the timeout
                                                 (default 20 minutes; run it again to keep waiting).
   browserbear close <tab> [--user-tab]          only closes a tab an agent opened, unless --user-tab
-  browserbear release <tab>                     take BrowserBear's marks off a tab and let go of it
+  browserbear release <tab>                     take BrowserBear's marks and debugger off a tab
 
-The user's own tabs (not opened by an agent, or handed to them) can be looked at with snap, read, shot
-and eval. click, hover, type, key, goto, upload and dialog need claim first, or --user-tab, and only when the
-user asked for work in that tab. close refuses them unless --user-tab, so only when they asked for it.
+The user's own tabs (ones no agent opened) can be looked at with snap, read, shot, eval, download and
+secret. click, hover, type, key, goto, upload and dialog need claim first, or --user-tab, and only when the
+user asked for work in that tab. A tab you handed to the user is still yours to carry on in. close refuses
+both unless --user-tab, so only when they asked for it.
   browserbear reload [--profile p]              reload the extension after changing it (all profiles by default)
   browserbear status
   browserbear fill <tab> [--item <title|id>] [--submit]
@@ -105,77 +111,13 @@ user asked for work in that tab. close refuses them unless --user-tab, so only w
 
 A profile is its whole Chrome name, email or folder, in any case: "Work", "you@company.com", "Default",
 "Profile 2". Part of a name doesn't count: you get the candidates back, and an error if two profiles share it.
-open and tabs print the profile they actually used. Names and folders need Chrome's profile list, which macOS can block; browserbear profiles shows what works.`;
+open and tabs print the profile they actually used. Folders need Chrome's profile list, which macOS can block;
+names also work from Chrome's Profiles menu. A profile that isn't connected is opened in Chrome for you.
+browserbear profiles shows what works. --profile agent is the agents' own browser (Helium, else Chrome), with
+its own sign-ins, started when first asked for; fill only works there.
 
-function parse(argv) {
-  const flags = {};
-  const pos = [];
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a.startsWith('--')) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      // --group is gone (Chrome kept every group on the bookmarks bar), but
-      // still eats its value so old commands don't read it as a URL.
-      if (next !== undefined && !next.startsWith('--') && ['profile', 'group', 'until-url', 'until-text', 'timeout', 'item', 'to', 'css', 'text', 'nth', 'reveal'].includes(key)) flags[key] = argv[++i];
-      else flags[key] = true;
-    } else pos.push(a);
-  }
-  return { cmd: pos.shift(), pos, flags };
-}
-
-function argsFor(cmd, pos, flags) {
-  const [a, b, ...rest] = pos;
-  const p = { profile: flags.profile };
-  switch (cmd) {
-    case 'profiles':
-    case 'status':
-    case 'reload':
-      return p;
-    case 'tabs':
-      return p;
-    case 'open':
-      return { ...p, url: a };
-    case 'claim':
-      return { ...p, match: pos.join(' ') };
-    case 'snap':
-      return { tab: a, full: !!flags.full };
-    case 'click':
-    case 'hover':
-      return { tab: a, ref: b, css: flags.css, text: flags.text, nth: flags.nth === undefined ? undefined : flags.nth === true ? NaN : Number(flags.nth), script: cmd === 'click' && !!flags.script, reveal: cmd === 'click' ? flags.reveal : undefined };
-    case 'type':
-      return { tab: a, ref: b === '-' ? undefined : b, text: rest.join(' '), submit: !!flags.submit, replace: !!flags.replace };
-    case 'key':
-      return { tab: a, key: b };
-    case 'goto':
-      return { tab: a, url: b };
-    case 'fill':
-      return { tab: a, item: flags.item, submit: !!flags.submit };
-    case 'read':
-    case 'show':
-    case 'focus':
-    case 'handoff':
-    case 'close':
-    case 'release':
-      return { tab: a };
-    case 'shot':
-      return { tab: a, file: b && path.resolve(b) };
-    case 'eval':
-      return { tab: a, js: [b, ...rest].join(' ') };
-    case 'cdp':
-      return { tab: a, method: b, params: rest[0] };
-    case 'upload':
-      return { tab: a, ref: b, files: rest };
-    case 'download':
-      return { tab: a, url: b, filename: rest[0] };
-    case 'secret':
-      return { tab: a, ref: b, css: flags.css, text: flags.text, nth: flags.nth === undefined ? undefined : flags.nth === true ? NaN : Number(flags.nth) };
-    case 'dialog':
-      return { tab: a, action: b, text: rest.join(' ') || undefined };
-    default:
-      return null;
-  }
-}
+A flag's value goes after it or after =: --profile Work, --profile=Work. After a lone --, everything is
+text, flags too: browserbear type 12 e3 -- --not-a-flag`;
 
 function request(msg, { attempt = 0 } = {}) {
   return new Promise((resolve, reject) => {
@@ -233,7 +175,9 @@ async function handoffAndWait({ tab, untilUrl, untilText, timeoutS }) {
   let last = null;
   let goneFor = 0;
   while (Date.now() - start < timeoutS * 1000) {
-    const look = await request({ id: 1, cmd: 'handoffLook', args: { tab: tabId, text: untilText }, thread }).catch(() => ({ unknown: true }));
+    // goneFor: the looks in a row so far that didn't find it, so the service
+    // forgets the tab on the same look this gives up on.
+    const look = await request({ id: 1, cmd: 'handoffLook', args: { tab: tabId, text: untilText, gone: goneFor }, thread }).catch(() => ({ unknown: true }));
     if (look.textUnsupported) throw new Error(`this profile's BrowserBear extension is too old for --until-text; use --until-url, or update it`);
     goneFor = look.gone ? goneFor + 1 : 0;
     if (goneFor >= CLOSED_AFTER) {
@@ -262,7 +206,6 @@ async function handoffAndWait({ tab, untilUrl, untilText, timeoutS }) {
 // shouldn't get to replace a file of the agent's (Codex review, 16 Nov). A
 // file path that's already there is an error, never overwritten.
 function moveTo(from, to) {
-  if (to === true) throw new Error('--to needs a folder or file path');
   let dest = path.resolve(to);
   const intoDir = to.endsWith('/') || fs.statSync(dest, { throwIfNoEntry: false })?.isDirectory();
   if (intoDir) fs.mkdirSync(dest, { recursive: true });
@@ -354,15 +297,16 @@ if (cmd === 'agent-only') {
   process.exitCode = cmd && cmd !== 'help' ? 1 : 0;
 } else {
   try {
+    const bad = flagError(flags);
+    if (bad) throw new Error(bad);
     if (cmd === 'handoff' && (flags.wait || flags['until-url'] !== undefined || flags['until-text'] !== undefined)) {
       const timeoutS = flags.timeout === undefined ? DEFAULT_WAIT_S : Number(flags.timeout);
       if (!(timeoutS > 0)) throw new Error(`--timeout takes a number of seconds, not ${flags.timeout}`);
-      for (const f of ['until-url', 'until-text']) if (flags[f] === true || flags[f]?.trim() === '') throw new Error(`--${f} needs a value`);
       process.exitCode = await handoffAndWait({ tab: args.tab, untilUrl: flags['until-url'], untilText: flags['until-text'], timeoutS });
     } else {
       // Which Threadbear thread is asking, so the tabs it uses carry its name
       // (service/marks.mjs). Unset outside Threadbear: the tab says "agent".
-      if (cmd === 'secret' && (typeof flags.to !== 'string' || !flags.to)) throw new Error('secret needs --to <file> to write the key to, e.g. --to ~/.config/gemini/api-key');
+      if (cmd === 'secret' && !flags.to) throw new Error('secret needs --to <file> to write the key to, e.g. --to ~/.config/gemini/api-key');
       const result = await request({ id: 1, cmd, args, thread });
       if (cmd === 'secret') {
         if (typeof result?.secret !== 'string') throw new Error('the BrowserBear service is older than this command; try again in a few seconds, once it has restarted');

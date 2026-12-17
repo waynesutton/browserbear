@@ -23,14 +23,15 @@ const THANKS_MS = Number(process.env.BROWSERBEAR_THANKS_MS) || 3_000;
 
 // Short enough to leave room for the page's own title; no "·", which
 // separates the name from the title.
+// A title that isn't a string (none yet) is no name, not a crash.
 const shortName = (title) => {
-  const t = title.replace(/·/g, '-').trim();
-  return t.length > 24 ? `${t.slice(0, 23).trimEnd()}…` : t;
+  const t = String(title ?? '').replace(/·/g, '-').trim();
+  return t.length > 24 ? `${t.slice(0, 23).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…` : t;
 };
 
 // send(tabId, mark | null) draws or clears a tab's marks; it rejects with
 // "No tab with id" once the tab is gone.
-export function createMarks({ send, log }) {
+export function createMarks({ send, log, tickMs = TICK_MS }) {
   const claims = new Map(); // tabId -> { thread, action, at, busy, yours, sent, waitSeen, doneClicked, thanks }
   const released = new Set(); // tabs you pressed ✕ on, which a wait mustn't mark again
   let threads = null; // id -> thread, from tb list; null until it first answers
@@ -40,7 +41,7 @@ export function createMarks({ send, log }) {
 
   function refreshThreads() {
     const tb = tbPath();
-    if (!tb || Date.now() - threadsAt < TICK_MS * 2) return Promise.resolve();
+    if (!tb || Date.now() - threadsAt < tickMs * 2) return Promise.resolve();
     loading ||= (async () => {
       const out = await run(tb, ['list', '--json']);
       try {
@@ -85,26 +86,60 @@ export function createMarks({ send, log }) {
   async function push(tabId) {
     const c = claims.get(tabId);
     if (!c) return;
-    const mark = markFor(c);
-    const key = JSON.stringify(mark);
-    if (key !== c.sent) {
-      try {
-        await send(tabId, mark);
-        c.sent = key;
-      } catch (e) {
-        if (/no tab/i.test(e.message)) claims.delete(tabId);
-        else log('mark failed', tabId, e.message); // an older extension, or a page that won't take scripts
-        return;
-      }
+    // One in-flight mark RPC per tab; concurrent calls coalesce instead of
+    // piling up on a slow/stuck tab when send() takes longer than tickMs.
+    if (c.sending) {
+      c.dirty = true;
+      return c.sending;
     }
-    if (!mark && claims.get(tabId) === c && !c.busy) claims.delete(tabId);
+    let active = true;
+    const run = (async () => {
+      try {
+      do {
+        c.dirty = false;
+        const mark = markFor(c);
+        const key = JSON.stringify(mark);
+        if (key !== c.sent) {
+          if (c.retryAt && Date.now() < c.retryAt) return;
+          try {
+            await send(tabId, mark);
+            c.sent = key;
+            c.fails = 0;
+            c.retryAt = 0;
+          } catch (e) {
+            if (/no tab/i.test(e.message)) {
+              claims.delete(tabId);
+            } else {
+              c.fails = (c.fails || 0) + 1;
+              c.retryAt = Date.now() + Math.min(60_000, tickMs * 2 ** Math.min(c.fails - 1, 10));
+              log('mark failed', tabId, e.message); // an older extension, or a page that won't take scripts
+            }
+            return;
+          }
+        }
+      } while (claims.get(tabId) === c && (c.dirty || JSON.stringify(markFor(c)) !== c.sent));
+      if (c.sent === 'null' && claims.get(tabId) === c && !c.busy && !markFor(c)) claims.delete(tabId);
+      } finally {
+        active = false;
+        c.sending = null;
+      }
+    })();
+    if (active) c.sending = run;
+    return run;
   }
 
-  setInterval(async () => {
-    if (!claims.size) return;
-    await refreshThreads();
-    for (const tabId of [...claims.keys()]) await push(tabId);
-  }, TICK_MS).unref();
+  let ticking = false;
+  const tickTimer = setInterval(async () => {
+    if (ticking || !claims.size) return;
+    ticking = true;
+    try {
+      await refreshThreads();
+      await Promise.allSettled([...claims.keys()].map((tabId) => push(tabId)));
+    } finally {
+      ticking = false;
+    }
+  }, tickMs);
+  tickTimer.unref();
 
   function claim(tabId, thread) {
     let c = claims.get(tabId);
@@ -122,10 +157,12 @@ export function createMarks({ send, log }) {
 
   return {
     get(tabId) { const c = claims.get(tabId); return c ? markFor(c) : null; },
-    // A command on the tab is starting (begin) or has finished (end).
+    // A command on the tab is starting (begin) or has finished (end). A Done
+    // already clicked stays clicked: an agent looking at a handed tab while
+    // its wait runs mustn't swallow it (handedOff and finished reset it).
     begin(tabId, thread, action) {
       const c = claim(tabId, thread);
-      Object.assign(c, { busy: c.busy + 1, at: Date.now(), action, yours: false, thanks: 0, doneClicked: false });
+      Object.assign(c, { busy: c.busy + 1, at: Date.now(), action, yours: false, thanks: 0 });
       soon(tabId);
     },
     end(tabId) {
@@ -144,11 +181,14 @@ export function createMarks({ send, log }) {
       soon(tabId);
     },
     // A `handoff --wait` is still watching this tab. Marks live in memory, so
-    // after a service restart this also puts the bar's claim back.
+    // after a service restart this also puts the bar's claim back. It's still
+    // the user's once an agent's command on it has finished: one that snapped
+    // it while they were stuck took Done off the bar for the rest of the wait.
     waiting(tabId, thread) {
       if (released.has(tabId)) return;
-      if (!claims.has(tabId)) Object.assign(claim(tabId, thread), { yours: true, at: Date.now() });
-      claims.get(tabId).waitSeen = Date.now();
+      const c = claims.get(tabId) ?? Object.assign(claim(tabId, thread), { at: Date.now() });
+      if (!c.busy) c.yours = true;
+      c.waitSeen = Date.now();
       soon(tabId);
     },
     // The pill's Done button. The wait hears on its next look.
@@ -171,9 +211,14 @@ export function createMarks({ send, log }) {
     },
     // From the pill's buttons.
     async release(tabId) {
+      const prev = claims.get(tabId)?.sending;
       claims.delete(tabId);
       released.add(tabId);
       await send(tabId, null).catch(() => {});
+      if (prev) {
+        await prev.catch(() => {});
+        if (!claims.has(tabId)) await send(tabId, null).catch(() => {});
+      }
     },
     // Opens the thread in the Mac app, with `open` rather than from Chrome,
     // which would ask first. An app too old to know the link (or none at
@@ -196,7 +241,14 @@ export function createMarks({ send, log }) {
     },
     // A profile (re)connected: its extension may have lost what it drew.
     resend() {
-      for (const c of claims.values()) c.sent = undefined;
+      for (const c of claims.values()) {
+        c.sent = undefined;
+        c.fails = 0;
+        c.retryAt = 0;
+      }
+    },
+    close() {
+      clearInterval(tickTimer);
     },
     // For `browserbear tabs`, so an agent can see a tab is another thread's.
     label(tabId) {

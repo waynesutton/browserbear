@@ -7,7 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { startBear } from './harness.mjs';
+import { spawn } from 'node:child_process';
+import { startBear, root } from './harness.mjs';
+import { encodeNative, nativeReader } from '../service/wire.mjs';
 
 async function setup(t, { agents = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-handoff-'));
@@ -43,7 +45,15 @@ else console.log('');
     conn.on('error', reject);
   });
   const profile = agents ? 'agent-chrome' : 'me@example.com';
-  if (agents) bear.fromExtension({ type: 'hello', instance: 'agent-chrome', email: null, name: 'agent', browser: 'Helium', version: 'test' });
+  if (agents) {
+    bear.fromExtension({ type: 'hello', instance: 'agent-chrome', email: null, name: 'agent', browser: 'Helium', version: 'test' });
+    // The hello goes down the native pipe; under load the open below could beat it
+    // and look for a profile called agent-chrome that hasn't said hello yet.
+    for (let i = 0; i < 100; i++) {
+      if (JSON.parse(await bear.browserbear('status')).profiles.includes('agent')) break;
+      await new Promise(r => setTimeout(r, 20));
+    }
+  }
   // This fake opens the page but has no snapshot, which is all open complains of.
   await assert.rejects(rpc('open', { url: 'https://example.com/check', profile }), /couldn't look at it yet/);
   return { ...bear, rpc, tab, calls, profile, requests: () => fs.existsSync(requests) ? fs.readFileSync(requests, 'utf8').trim().split('\n').map(JSON.parse) : [] };
@@ -113,6 +123,80 @@ test("a still of the user's own Chrome tab, but none once it's handed to them", 
   // Cached, and no debugger on the page while they sign in.
   await b.rpc('panelStill', { tab: 8, profile: instance });
   assert.equal(b.calls.screenshot, 1);
+});
+
+// The guard read the mark, which lives in memory: after a restart, a tab
+// handed over with no --wait had none, and got the debugger every 20 s.
+test("none of a tab handed to them after the service restarts either", async t => {
+  const b = await setup(t);
+  const instance = (await b.rpc('panelState')).tabs[0].profile;
+  await b.browserbear('handoff', '8');
+  const { pid } = JSON.parse(await b.browserbear('status'));
+  process.kill(pid);
+  for (let i = 0; i < 80; i++) {
+    const now = JSON.parse(await b.browserbear('status').catch(() => '{}'));
+    if (now.pid && now.pid !== pid && now.profiles.length) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.equal((await b.rpc('panelStill', { tab: 8, profile: instance })).data, null);
+  assert.equal(b.calls.screenshot, 0);
+});
+
+// handoff --wait clears the handed flag when the user finishes. A tab they
+// left in their own window is still theirs, so the panel mustn't put the
+// debugger (and Chrome's "started debugging" bar) back on it.
+test("none of a tab left in the user's window after a handoff wait finishes", async t => {
+  const b = await setup(t);
+  const instance = (await b.rpc('panelState')).tabs[0].profile;
+  b.tab.bear = false; // the handoff moved it into the user's own window
+  const waiting = b.browserbear('handoff', '8', '--wait', '--timeout', '20');
+  for (let i = 0; i < 100 && !b.calls.probe; i++) await new Promise(r => setTimeout(r, 20));
+  b.tab.url = 'https://example.com/finished';
+  b.tab.title = 'Finished';
+  assert.match(await waiting, /user has finished/);
+  assert.equal((await b.rpc('panelStill', { tab: 8, profile: instance })).data, null);
+  assert.equal(b.calls.screenshot, 0);
+});
+
+// The agents' browser draws its own stills, with no debugger bar, and the panel
+// is where the user clicks Done for those handoffs, so they keep their still.
+test("a still of an agents'-browser tab while it's handed over", async t => {
+  const b = await setup(t, { agents: true });
+  await b.browserbear('handoff', '8');
+  assert.equal((await b.rpc('panelStill', { tab: 8, profile: 'agent-chrome' })).data, 'c3RpbGw=');
+  assert.equal(b.calls.still, 1);
+});
+
+// If BrowserBear can't tell whose a Chrome tab is (here agent-only is on, so it
+// won't look at the user's profiles at all), it takes no still of it.
+test("no still of a user's Chrome tab whose owner can't be told", async t => {
+  const b = await setup(t);
+  const instance = (await b.rpc('panelState')).tabs[0].profile;
+  await b.browserbear('agent-only', 'on');
+  assert.equal((await b.rpc('panelStill', { tab: 8, profile: instance })).data, null);
+  assert.equal(b.calls.screenshot, 0);
+});
+
+// Agent-only looks for a tab's owner in the agents' browser alone, whose ids
+// can be the same as one of Mike's tabs (Gemini's review).
+test("agent-only takes no still of a Chrome tab, even one whose id the agents' browser also has", async t => {
+  const b = await setup(t);
+  const instance = (await b.rpc('panelState')).tabs[0].profile;
+  // The agents' browser, as its own host, with a tab 8 of its own.
+  const host = spawn(process.execPath, [path.join(root, 'host', 'browserbear-host.mjs'), 'chrome-extension://y/'], { env: b.env });
+  t.after(() => host.kill());
+  host.stdout.on('data', nativeReader(msg => {
+    if (msg.type) return;
+    host.stdin.write(encodeNative({ id: msg.id, ok: true, result: msg.op === 'tabs' ? [{ ...b.tab }] : true }));
+  }));
+  host.stdin.write(encodeNative({ type: 'hello', instance: 'agent-chrome', email: null, name: 'agent', browser: 'Helium', version: 'test' }));
+  for (let i = 0; i < 100; i++) {
+    if (JSON.parse(await b.browserbear('status')).profiles.includes('agent')) break;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  await b.browserbear('agent-only', 'on');
+  assert.equal((await b.rpc('panelStill', { tab: 8, profile: instance })).data, null);
+  assert.equal(b.calls.screenshot, 0);
 });
 
 test('an older Threadbear panel is told to update', async t => {

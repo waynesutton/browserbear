@@ -17,11 +17,11 @@
 // Threadbear's Browser panel reads tabs.json to learn which tabs a thread has,
 // and asks the service for a still of each page and to bring its window forward.
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { HOME, SOCKET, line, lineReader } from '../service/wire.mjs';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { HOME, SOCKET, line, serviceLink } from '../service/wire.mjs';
 import { launchHidden } from './launch-hidden.mjs';
 import { stayBehind } from './stay-behind.mjs';
 
@@ -95,7 +95,6 @@ async function runningApp(url) {
     });
     const pid = info?.result?.processInfo?.find((p) => p.type === 'browser')?.id;
     if (!pid) return { sock, path: null };
-    const { execFileSync } = await import('node:child_process');
     return { sock, pid, path: execFileSync('/bin/ps', ['-o', 'comm=', '-p', String(pid)]).toString().trim() };
   } catch {
     sock.close();
@@ -136,7 +135,6 @@ async function closeBrowser(askToClose, pid) {
   askToClose();
   for (let i = 0; i < 25 && (await browserWsUrl()); i++) await sleep(200);
   if (!(await browserWsUrl()) || !pid) return;
-  const { execFileSync } = await import('node:child_process');
   let args = '';
   try {
     args = execFileSync('/bin/ps', ['-o', 'args=', '-p', String(pid)]).toString();
@@ -195,6 +193,11 @@ const sessionTarget = new Map(); // sessionId -> targetId
 // Cross-origin iframes, attached as child sessions of their tab's (see the
 // extension's frameSessions). sessionId -> { tabTarget, targetId, url, parent }
 const frameSessions = new Map();
+// A tab's frames go with it, or with its session: Chrome needn't say each
+// child detached, and `frames` listed dead sessions.
+const dropFrames = (tabTarget) => {
+  for (const [id, f] of frameSessions) if (f.tabTarget === tabTarget) frameSessions.delete(id);
+};
 const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }] };
 
 function browserCall(method, params = {}, sessionId, timeoutMs = 30_000) {
@@ -205,6 +208,12 @@ function browserCall(method, params = {}, sessionId, timeoutMs = 30_000) {
       reject(new Error(`cdp timed out after ${timeoutMs / 1000}s: ${method}`));
     }, timeoutMs);
     cdpWaiting.set(id, { resolve, reject, timer });
+    // A socket that's closing drops what's sent: fail now, not at the timeout.
+    if (ws?.readyState !== WebSocket.OPEN) {
+      cdpWaiting.delete(id);
+      clearTimeout(timer);
+      return reject(new Error(`${BROWSER_NAME} isn't connected: ${method}`));
+    }
     ws.send(JSON.stringify({ id, method, params, sessionId }));
   });
 }
@@ -246,7 +255,12 @@ let ids = {};
 try {
   ids = JSON.parse(fs.readFileSync(IDS, 'utf8'));
 } catch {}
-let nextTab = Math.max(1000, ...Object.values(ids)) + 1;
+// Past any id Chrome can give a tab (a SessionID, an int32): the service keys
+// tabs by id alone, and from 1001 the agents' tab 1005 could be one of Mike's
+// too, so a command for one went to the other (Dec 2026 audit). Ids handed
+// out before keep theirs.
+const FIRST_TAB = 2 ** 31;
+let nextTab = Math.max(FIRST_TAB, ...Object.values(ids).filter((n) => n > FIRST_TAB)) + 1;
 // Which thread has which page, kept so a restart of this host doesn't orphan them.
 const OWNERS = path.join(DIR, 'tab-threads.json');
 let owners = {};
@@ -284,7 +298,6 @@ function track(info) {
       tab.popup = true;
     }
   }
-  if (tab.url !== info.url) tab.activeAt = Date.now();
   tab.url = info.url;
   tab.title = info.title;
   return tab;
@@ -333,9 +346,22 @@ function writeState() {
   }, 50);
 }
 
-async function sessionFor(tab, enableTimeoutMs = 30_000) {
+// One attach at a time per tab: two commands arriving together (the panel's
+// still and an agent's cdp) each attached, and the first session was never
+// let go, so every dialog in the tab was reported twice.
+const attaching = new Map(); // targetId -> the attach in flight
+// The attach in flight first: its session is in `sessions` before Page.enable
+// has answered, and a command sent on it then ran on a page not set up yet.
+function sessionFor(tab, enableTimeoutMs) {
+  if (attaching.has(tab.targetId)) return attaching.get(tab.targetId);
   const have = sessions.get(tab.targetId);
-  if (have) return have;
+  if (have) return Promise.resolve(have);
+  const p = attach(tab, enableTimeoutMs).finally(() => attaching.delete(tab.targetId));
+  attaching.set(tab.targetId, p);
+  return p;
+}
+
+async function attach(tab, enableTimeoutMs = 30_000) {
   const { sessionId } = await browserCall('Target.attachToTarget', { targetId: tab.targetId, flatten: true });
   sessions.set(tab.targetId, sessionId);
   sessionTarget.set(sessionId, tab.targetId);
@@ -409,6 +435,11 @@ function loaded(tab, timeoutMs = 25_000) {
   return new Promise((resolve) => {
     const start = Date.now();
     const look = () => {
+      // A tab closed while it loads (its window shut, or the page closing
+      // itself) never finishes, and open waited the whole 25 s to say it had
+      // gone (sweep, 1 Dec 2026). Resolved, not rejected, so the service's
+      // error still names the tab.
+      if (!known.has(tab.tabId)) return resolve(tab);
       if (tab.status === 'complete' || Date.now() - start > timeoutMs) return resolve(tab);
       setTimeout(look, 50);
     };
@@ -446,6 +477,7 @@ function onEvent(m) {
       known.delete(tabId);
       byTarget.delete(params.targetId);
       sessions.delete(params.targetId);
+      dropFrames(params.targetId);
       if (owners[params.targetId]) {
         delete owners[params.targetId];
         fs.writeFileSync(OWNERS, JSON.stringify(owners));
@@ -463,18 +495,27 @@ function onEvent(m) {
     browserCall('Target.setAutoAttach', AUTO_ATTACH, params.sessionId).catch(() => {});
     return;
   }
+  // A session that ends takes the frames under it: Chrome needn't say each
+  // child went, and `frames` kept listing them.
   if (method === 'Target.detachedFromTarget') {
-    frameSessions.delete(params.sessionId);
+    const gone = [params.sessionId];
+    for (let i = 0; i < gone.length; i++) {
+      frameSessions.delete(gone[i]);
+      for (const [id, f] of frameSessions) if (f.parent === gone[i]) gone.push(id);
+    }
     const targetId = sessionTarget.get(params.sessionId);
     sessionTarget.delete(params.sessionId);
-    if (targetId) sessions.delete(targetId);
+    // Only while it's still the tab's session: a newer one has frames of its own.
+    if (targetId && sessions.get(targetId) === params.sessionId) {
+      sessions.delete(targetId);
+      dropFrames(targetId);
+    }
     return;
   }
   const targetId = sessionId && sessionTarget.get(sessionId);
   const tab = targetId && known.get(byTarget.get(targetId));
   if (!tab) return;
   if (method === 'Page.frameStartedLoading' && params.frameId === tab.mainFrame) {
-    tab.activeAt = Date.now();
     tab.status = 'loading';
     writeState();
   }
@@ -491,14 +532,19 @@ function onEvent(m) {
 }
 
 // What `handoff --wait` asks: is there still a sign-in form, and is this text
-// here? Yes or no only, as with the extension, and text matches the same way
-// (whatever its case or line breaks). Main frame only, for now.
+// here? Yes or no only, as with the extension (probePage in
+// extension/background.js), and the same way: a one-time-code field counts as
+// a sign-in, and every frame is asked (probe below). Password-only and
+// main-frame-only, a 2FA step in a page whose address never changed read as
+// the sign-in gone, and the wait finished while the user typed the code.
 const PROBE = (text) => `(() => {
-  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   const tidy = (s) => s.replace(/\\s+/g, ' ').trim().toLowerCase();
-  const signInForm = [...document.querySelectorAll('input[type=password]')].some(seen);
   const want = ${JSON.stringify(text ?? null)};
-  return { signInForm, text: want ? tidy(document.body?.innerText || '').includes(tidy(want)) : false };
+  const fields = document.querySelectorAll('input[type=password], input[autocomplete="one-time-code"]');
+  return {
+    signInForm: [...fields].some((f) => f.checkVisibility()),
+    text: want != null && tidy(document.body?.innerText || '').includes(tidy(want)),
+  };
 })()`;
 
 const STARTS_INPUT = /^Input\.dispatch|^Runtime\.(evaluate|callFunctionOn)$/;
@@ -579,7 +625,14 @@ const ops = {
     return { data, at: Date.now() };
   },
 
+  // With the new code: a fresh copy of this host takes over before it goes.
+  // Nothing else started one for pages already open in the browser, so after
+  // a reload every agent working there waited 10 s and was told its tab was
+  // out of reach, until something asked for --profile agent (sweep, 1 Dec
+  // 2026). The new one adopts the browser as it is, and its tabs keep their
+  // ids (tab-ids.json). It doesn't take this one, its parent, for a second host.
   async reload() {
+    spawn(process.execPath, [fileURLToPath(import.meta.url)], { detached: true, stdio: 'ignore', cwd: HOME }).unref();
     setTimeout(() => process.exit(0), 100);
     return true;
   },
@@ -599,21 +652,60 @@ const ops = {
     return tabInfo(tab);
   },
 
+  // Every frame, each in a world of BrowserBear's own: the page's session and
+  // each cross-origin frame's (set up first, as only `frames` did before, so a
+  // probe after a host restart missed them), and in each, every frame it runs
+  // (a frame from the same site on another port shares the page's process but
+  // not its document). Yes if any says yes; none that could be asked is null
+  // for both, not "no". A sign-in form is null too when any frame couldn't be
+  // asked: one mid-navigation to its one-time-code step made the whole tab
+  // "no sign-in form", which ends a handoff (Codex's review).
   async probe({ tabId, text }) {
-    const r = await browserCall('Runtime.evaluate', { expression: PROBE(text), returnByValue: true }, await sessionFor(tabOf(tabId)), 5_000).catch(() => null);
-    return r?.result?.value ?? { signInForm: null, text: null };
+    const tab = tabOf(tabId);
+    const frames = await ops.frames({ tabId }).catch(() => null);
+    const sessions = [await sessionFor(tab).catch(() => null), ...(frames || []).map((f) => f.sessionId)].filter(Boolean);
+    const ask = async (session) => {
+      const tree = await browserCall('Page.getFrameTree', {}, session, 5_000).catch(() => null);
+      if (!tree) return [null];
+      const ids = [];
+      const walk = (n) => n && (ids.push(n.frame.id), (n.childFrames || []).forEach(walk));
+      walk(tree?.frameTree);
+      return Promise.all(ids.map(async (frameId) => {
+        const world = await browserCall('Page.createIsolatedWorld', { frameId, worldName: 'browserbear' }, session, 5_000).catch(() => null);
+        if (!world) return null;
+        const r = await browserCall('Runtime.evaluate', { expression: PROBE(text), returnByValue: true, contextId: world.executionContextId }, session, 5_000).catch(() => null);
+        return r?.result?.value ?? null;
+      }));
+    };
+    // Text is only waited on to show up, so a frame that couldn't be asked
+    // leaves it at no, as before.
+    // Frames that couldn't be listed count as one that couldn't be asked.
+    const all = [...(await Promise.all(sessions.map(ask))).flat(), ...(frames ? [] : [null])];
+    const answers = all.filter(Boolean);
+    if (!answers.length) return { signInForm: null, text: null };
+    const signInForm = answers.some((a) => a.signInForm) || (answers.length < all.length ? null : false);
+    return { signInForm, text: answers.some((a) => a.text) };
   },
 
   async cdp({ tabId, method, params, sessionId, timeoutMs }) {
     const tab = tabOf(tabId);
-    tab.activeAt = Date.now();
     if (sessionId && frameSessions.get(sessionId)?.tabTarget !== tab.targetId) throw new Error(`No session with given id: ${sessionId}`);
     // What can make a page open a window: who's in front is noted first, to
     // hand the front back if it does. Not a key or button coming back up,
     // which is after the window opened.
     if (STARTS_INPUT.test(method) && !/Released$|^keyUp$/.test(params?.type || '')) await behind.note();
     // The service can ask to wait longer (download's fetch), never shorter.
-    return browserCall(method, params || {}, sessionId || (await sessionFor(tab)), Math.max(30_000, Number(timeoutMs) || 0));
+    const send = async () => browserCall(method, params || {}, sessionId || (await sessionFor(tab)), Math.max(30_000, Number(timeoutMs) || 0));
+    // The service's goto comes here, not to navigate, so this is where the
+    // last page's load error goes, as goTo does it for open. It stayed, and
+    // after one open that failed (a dev server not up yet) every goto in the
+    // tab said the page hadn't loaded, and one that really failed said nothing
+    // (sweep, 1 Dec 2026). The tab's own page only, not a frame's.
+    if (method !== 'Page.navigate' || sessionId || params?.frameId) return send();
+    tab.loadError = undefined;
+    const r = await send();
+    if (r?.errorText && r.errorText !== 'net::ERR_ABORTED') tab.loadError = r.errorText;
+    return r;
   },
 
   // The tab's cross-origin iframes, each with the sessionId cdp takes for it.
@@ -637,9 +729,17 @@ const ops = {
 
   async detach({ tabId }) {
     const tab = tabOf(tabId);
+    // An attach under way would otherwise finish after this and stay.
+    await attaching.get(tab.targetId)?.catch(() => {});
     const session = sessions.get(tab.targetId);
-    if (session) await browserCall('Target.detachFromTarget', { sessionId: session }).catch(() => {});
+    if (!session) return true;
+    // Forgotten before Chrome is asked, not after: a command meanwhile then
+    // attaches afresh rather than use the one going, and the answer coming
+    // back can't wipe that newer session (Codex's and Gemini's reviews).
     sessions.delete(tab.targetId);
+    sessionTarget.delete(session);
+    dropFrames(tab.targetId);
+    await browserCall('Target.detachFromTarget', { sessionId: session }).catch(() => {});
     return true;
   },
 
@@ -685,35 +785,54 @@ const browserPid = async () => (await browserCall('SystemInfo.getProcessInfo').c
 
 // ---- The service ----
 
-let sock = null;
-const post = (msg) => sock?.write(line(msg));
+let service = { sock: null };
+const post = (msg) => service.sock?.write(line(msg));
 
 async function onService(msg) {
   if (msg.type) return;
   const handler = ops[msg.op];
   try {
     if (!handler) throw new Error(`unknown op ${msg.op}`);
+    // Mid-restart, a command goes to the browser that's coming, not the one
+    // that went (whose socket swallowed it, and it timed out 30 s later).
+    if (restartingNow) await restartingNow;
     post({ id: msg.id, ok: true, result: await handler(msg.args || {}) });
   } catch (e) {
     post({ id: msg.id, ok: false, error: String(e?.message || e) });
   }
 }
 
-function connectService(delay = 0) {
-  setTimeout(() => {
-    const s = net.createConnection(SOCKET);
-    s.on('connect', () => {
-      sock = s;
+function connectService() {
+  service = serviceLink({
+    onConnect(s) {
       s.write(line({ type: 'hello', instance: 'agent-chrome', email: null, name: 'agent', browser: BROWSER_NAME, version: 'agent' }));
       log('connected to service');
-    });
-    s.on('data', lineReader(onService));
-    s.on('error', (e) => log('service socket', e.code || e.message));
-    s.on('close', () => {
-      sock = null;
-      connectService(Math.min(5000, delay * 2 || 250));
-    });
-  }, delay);
+    },
+    onMessage: onService,
+    onError: (e) => log('service socket', e.code || e.message),
+  });
+}
+
+// ---- One host at a time ----
+
+// Two hosts answering as the one browser knock each other off the service,
+// each taking the connection back as it reconnects, for as long as the browser
+// runs: one started while another was only reconnecting after a service
+// restart, or still restarting an updated browser (sweep, 1 Dec 2026). So a
+// second copy of this file leaves. Found by its running process rather than a
+// pid file, which hosts from before this didn't write. The one that started
+// this (reload's handover) doesn't count.
+function otherHost() {
+  const me = fileURLToPath(import.meta.url);
+  // Node running this very file, not an editor that has it open.
+  const running = new RegExp(`^(?:.*/)?node\\s+${me.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+  try {
+    for (const row of execFileSync('/bin/ps', ['-axwwo', 'pid=,args=']).toString().split('\n')) {
+      const [, pid, args] = /^\s*(\d+)\s+(.*)$/.exec(row) || [];
+      if (pid && Number(pid) !== process.pid && Number(pid) !== process.ppid && running.test(args.trim())) return Number(pid);
+    }
+  } catch {}
+  return null;
 }
 
 log('host up', os.hostname());
@@ -722,6 +841,13 @@ process.on('uncaughtException', (e) => {
   log('failed:', e?.stack || e);
   process.exit(1);
 });
+const other = otherHost();
+if (other) {
+  log('another host is running, pid', other, "so this one isn't needed");
+  // Once that's written: the log has only just opened.
+  await new Promise((r) => logFile.end(r));
+  process.exit(0);
+}
 await connectChrome().catch((e) => {
   log('failed to start:', e.message);
   process.exit(1);

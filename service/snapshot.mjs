@@ -43,12 +43,19 @@ export class RefMap {
   node(ref) {
     return this.byRef.get(ref);
   }
+  // A new document: every ref goes, and numbering carries on, so an old one
+  // is unknown rather than a new page's element with the same node id.
+  forget() {
+    this.byNode.clear();
+    this.byRef.clear();
+  }
 }
 
-const clip = (s) => {
-  s = String(s ?? '').replace(/\s+/g, ' ').trim();
-  return s.length > MAX_NAME ? s.slice(0, MAX_NAME - 1) + '…' : s;
-};
+// At most n characters, the last an ellipsis if it's cut, and never cut
+// between the two halves of an emoji (which printed as "�").
+export const cut = (s, n) => (s.length > n ? s.slice(0, n - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : s);
+
+const clip = (s) => cut(String(s ?? '').replace(/\s+/g, ' ').trim(), MAX_NAME);
 
 const propValue = (node, name) => node.properties?.find((p) => p.name === name)?.value?.value;
 
@@ -162,13 +169,25 @@ export function compact(axNodes, refs, fileInputs = new Map(), masked = new Set(
   return lines;
 }
 
+// The lines of `a` left once each line of `b` has taken one of its copies.
+function without(a, b) {
+  const left = new Map();
+  for (const l of b) left.set(l, (left.get(l) || 0) + 1);
+  return a.filter((l) => {
+    const n = left.get(l);
+    if (!n) return true;
+    left.set(l, n - 1);
+    return false;
+  });
+}
+
 // Returns the cheaper of a diff against the last snapshot and the full list.
 export function diff(before, after) {
   if (!before) return { full: true, text: after.join('\n') };
-  const was = new Set(before);
-  const now = new Set(after);
-  const added = after.filter((l) => !was.has(l));
-  const removed = before.filter((l) => !now.has(l));
+  // Counted, not a set: a second "[dialog]" or "# Billing" just like the first
+  // is a change, and so is one of two going.
+  const added = without(after, before);
+  const removed = without(before, after);
   if (!added.length && !removed.length) return { full: false, text: '(no change)' };
   const text = [...removed.map((l) => `- ${l}`), ...added.map((l) => `+ ${l}`)].join('\n');
   // A navigation changes nearly everything; then the plain list is shorter.
